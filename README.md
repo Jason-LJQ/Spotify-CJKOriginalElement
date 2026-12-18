@@ -30,12 +30,13 @@ The plugin rewrites metadata in Spotify's networking layer without changing the 
 - Restores track, album and artist names in IdentityTrait and client-requested TRACK_V4 metadata, including structured title fields.
 - Replaces a delivered name only when a name without CJK text gains CJK text. Chinese, Latin-only and case-only differences from another release keep Spotify's values. Each artist is checked separately.
 - Uses a track's canonical release when it supplies an original CJK name. Otherwise, it can follow a server-provided album association, an observed reverse canonical link or a sibling track’s canonical release. Indirect track matches require a unique ISRC with identical duration, disc and track number; reverse and sibling matches require a canonical link to the requested track or to its resolved, non-CJK canonical target. Sibling-release discovery runs only when the observed performance language is Japanese, undetermined, non-linguistic, or absent.
-- Looks up artist names independently. Chinese-language CJK names take priority; Japanese fallback names must contain kanji or hiragana. Pure katakana fallback names are rejected.
+- Looks up artist names independently in the order of a configurable language list (Simplified Chinese, then Japanese by default; Traditional Chinese for Taiwan and Hong Kong and Korean are optional). Songs tagged as Japanese, Chinese or Korean use their own language first unless **Follow List Order** is on. Japanese names must contain kanji or hiragana; pure katakana names are rejected without language evidence.
+- Optionally names tracks, albums and artists from Apple Music's public catalog (**Apple Music Lookup**, on by default) when Spotify's own data still has no CJK name. Tracks match by ISRC with the same duration, disc and track number; album names apply only to the matched album; artist names require matching Apple artist records. Only display names change, never links or playback.
 - Resolves names on original-release artist entities before retaining the client's artist links, and applies learned names to artist entities, track contributors and search results. Playlist names remain user content.
 - Handles plain and gzip metadata requests and removes old name-query etags so refreshed metadata can be rewritten.
 - Processes large original-name lookups in batches with limited concurrency. Request failures can retry in smaller batches, and incomplete responses retry only the affected entities. By default, verified changes are retained, while unresolved names and unparseable entries keep Spotify’s values. Failed items remain retryable; diagnostics record warnings when enabled.
 
-Completed lookups without an unambiguous original name keep the available client value. The plugin does not guess replacements by title, change the app language or unlock region-restricted content. Korean and song-title multilingual fallback are not enabled.
+Completed lookups without an unambiguous original name keep the available client value. The plugin does not guess replacements by title, change the app language or unlock region-restricted content.
 
 ## Compatibility
 
@@ -67,6 +68,17 @@ The English management page includes versions, hook status, database row counts 
 **Show Original and Previous Song Titles** is on by default. New responses follow the switch immediately. Switching it selects **Reset Spotify Metadata and Library Index** and shows a notice; titles already cached by Spotify keep their previous display until that reset is applied. The reset is not forced: tap **Apply** to run it, or deselect it.
 
 **Show Original and Previous Artist Names in Credits** is on by default and affects only Credits. Spotify also caches Credits, so switching it selects the same metadata reset.
+
+The **Original Names** section holds the language settings:
+
+- **Apple Music Lookup** (on by default): when a track still has no CJK name after Spotify's lookups, the plugin sends its ISRC, and for artists the Apple artist IDs found from those songs, to Apple's public Apple Music catalog API (`amp-api.music.apple.com`) for the storefronts of the enabled languages. Requests use a public web token fetched from `music.apple.com` and carry no Spotify account data. Each response waits at most 5 seconds for Apple; failures keep Spotify's values. Turning it off stops all Apple requests.
+- **Languages**: drag to reorder and switch items on or off.
+- **Follow List Order** (off by default): always use the list order, even for songs tagged with another listed language.
+- **Check Songs Tagged in Other Languages** (on by default, needs a Chinese item): songs tagged as English or another unlisted language accept only Chinese-storefront names containing Han characters from artists with Chinese, Japanese or Korean songs.
+- **Add Other Names in Brackets** (off by default): show another listed-language name, or the Latin name, after an artist name.
+- **Accept Transcriptions** (off by default): accept katakana-only and Hangul-only names without language evidence; Western artists and songs may then show transcriptions.
+
+Changing these settings selects the metadata reset, and the plugin-cache reset where learned artist names depend on them.
 
 **Strict Mode** is off by default and takes effect immediately. When enabled, a failed original-name lookup or an unparseable client response fails the request instead of delivering names without enhancement. This can cause pages or search results to fail to load. Search can still use cached names before a metadata request template is available.
 

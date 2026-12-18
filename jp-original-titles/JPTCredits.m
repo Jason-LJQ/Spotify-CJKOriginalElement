@@ -78,7 +78,7 @@ static NSData *JPTNativeCreditsValue(const JPTField *value, NSDictionary *previo
         if (!cok) return nil;
         if (!navigable && name && role && [group isEqualToString:@"Original Metadata"]) [existing addObject:@[role, name]];
         // Only the display name changes; role, URI, links and group stay as Spotify sent them.
-        NSString *renamed = uri ? artistNames[uri] : nil;
+        NSString *renamed = uri ? JPTArtistDisplayName(uri, artistNames[uri], name) : nil;
         if (renamed && combine) renamed = [NSString stringWithFormat:@"%@\uFF5C%@", renamed, name];
         NSData *contributor = name && JPTUpgradesName(name, renamed) ? JPTReplaceString(f.data, f.len, 1, renamed, NULL) : nil;
         if (contributor) { JPTWriteData(out, 1, contributor); changed = YES; }

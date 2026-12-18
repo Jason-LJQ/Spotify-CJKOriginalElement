@@ -164,6 +164,7 @@ static NSString *JPTBase62(const uint8_t *gid, size_t len) {
 @property (nonatomic) uint64_t number;
 @property (nonatomic) uint64_t disc;
 @property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *artists;
+@property (nonatomic) BOOL appleAlbum;   // albumName came from Apple: it names only the album with albumURI
 @end
 
 @implementation JPTTrackInfo
@@ -182,6 +183,7 @@ static BOOL JPTParseEntity(const uint8_t *p, size_t len, NSString **name, NSStri
 
 @interface JPTAlbumInfo : JPTTrackInfo
 @property (nonatomic, copy) NSSet<NSString *> *trackURIs;
+@property (nonatomic, copy) NSString *upc;
 @end
 @implementation JPTAlbumInfo
 @end
@@ -194,7 +196,16 @@ static JPTAlbumInfo *JPTParseAlbum(const uint8_t *p, size_t len) {
     while (JPTNext(&r, &f, &ok)) {
         if (f.field == 2) info.name = JPTString(&f);
         else if (f.field == 18) info.originalTitle = JPTString(&f);
-        else if (f.field == 35) {
+        else if (f.field == 10 && f.wire == 2) {
+            // External ID {1 type, 2 value}; only the UPC is used (Apple album names)
+            NSString *type = nil, *value = nil;
+            JPTReader er = JPTReaderMake(f.data, f.len); JPTField ef; BOOL eok;
+            while (JPTNext(&er, &ef, &eok)) {
+                if (ef.field == 1) type = JPTString(&ef);
+                else if (ef.field == 2) value = JPTString(&ef);
+            }
+            if (eok && [type isEqualToString:@"upc"] && value.length) info.upc = value;
+        } else if (f.field == 35) {
             NSString *uri = JPTString(&f);
             if ([uri hasPrefix:@"spotify:album:"] && uri.length == 36) info.canonicalURI = uri;
         } else if (f.field == 11 && f.wire == 2) {
@@ -574,6 +585,9 @@ static BOOL JPTUpgradesName(NSString *old, NSString *name) {
     return name.length && !JPTHasCJK(old) && JPTHasCJK(name);
 }
 
+#include "JPTLanguages.m"
+#include "JPTAppleRules.m"
+
 static JPTTrackInfo *JPTMergeInfo(JPTTrackInfo *client, JPTTrackInfo *original) {
     if (!client) return original;
     if (!original || original == client) return client;
@@ -667,6 +681,7 @@ static JPTTrackInfo *JPTNamedArtists(JPTTrackInfo *info, NSDictionary<NSString *
     copy.artists = [NSMutableArray array];
     copy.performanceLanguages = info.performanceLanguages;
     copy.isrc = info.isrc; copy.duration = info.duration; copy.number = info.number; copy.disc = info.disc;
+    copy.appleAlbum = info.appleAlbum;
     for (NSArray *artist in info.artists) [copy.artists addObject:@[JPTPick(artist[0], names[artist[1]]) ?: artist[0], artist[1]]];
     return copy;
 }
@@ -757,15 +772,19 @@ static JPTTrackInfo *JPTSelectedOriginal(NSString *uri, JPTTrackInfo *info, NSDi
     if (original && JPTHasCJK(original.name) && JPTDirectCompatible(info, original)) return original;
     return JPTAlbumOriginal(info, originals) ?: JPTIndirectOriginal(uri, info, originals);
 }
-static JPTTrackInfo *JPTPreferredInfoWithArtists(NSString *uri, NSDictionary *tracks, NSDictionary *originals, NSDictionary *names) {
+static JPTTrackInfo *JPTPreferredInfoMode(NSString *uri, NSDictionary *tracks, NSDictionary *originals, NSDictionary *names, BOOL apple) {
     JPTTrackInfo *own = tracks[uri] ?: originals[uri];
     if (!own || !own.name.length) return nil;
     JPTTrackInfo *info = JPTMergeInfo(own, originals[uri]);
     JPTTrackInfo *original = JPTSelectedOriginal(uri, info, tracks, originals);
-    return original ? JPTAdoptOriginal(info, JPTNamedArtists(original, names)) : info;
+    // Step d (Apple) only names the track itself when a, b and c found no original
+    return original ? JPTAdoptOriginal(info, JPTNamedArtists(original, names)) : apple ? JPTAppleOverlay(uri, info) : info;
+}
+static JPTTrackInfo *JPTPreferredInfoWithArtists(NSString *uri, NSDictionary *tracks, NSDictionary *originals, NSDictionary *names) {
+    return JPTPreferredInfoMode(uri, tracks, originals, names, YES);
 }
 static JPTTrackInfo *JPTPreferredInfo(NSString *uri, NSDictionary *tracks, NSDictionary *originals) {
-    return JPTPreferredInfoWithArtists(uri, tracks, originals, @{});
+    return JPTPreferredInfoMode(uri, tracks, originals, @{}, NO);
 }
 static NSSet *JPTResolutionArtists(NSDictionary *all, NSSet *uris) {
     NSMutableSet *artists = [JPTTrackArtists(all, uris) mutableCopy];
@@ -823,7 +842,7 @@ static NSData *JPTRewriteIdentity(const JPTField *value, JPTTrackInfo *track, NS
     NSMutableData *keptParent = [NSMutableData data];
     NSMutableData *renamedContributors = [NSMutableData data];
     BOOL renamedArtist = NO;
-    NSString *oldName = nil, *oldAlbum = nil;
+    NSString *oldName = nil, *oldAlbum = nil, *oldParentURI = nil;
     NSMutableArray<NSString *> *oldArtists = [NSMutableArray array];
     while (JPTNext(&r, &f, &ok)) {
         if (f.field == 2) {
@@ -834,6 +853,7 @@ static NSData *JPTRewriteIdentity(const JPTField *value, JPTTrackInfo *track, NS
         if (f.field == 4) {
             hadParent = YES;
             oldAlbum = JPTSubString(&f, 1);
+            oldParentURI = JPTSubString(&f, 2);
             JPTWriteRaw(keptParent, &f);
             continue;
         }
@@ -852,10 +872,12 @@ static NSData *JPTRewriteIdentity(const JPTField *value, JPTTrackInfo *track, NS
     *oldSummary = JPTSummary(oldName, oldArtists);
     // IdentityTrait is what Spotify displays; keep each name unless it gains CJK text.
     NSMutableArray<NSString *> *newArtists = [NSMutableArray array];
-    for (NSArray<NSString *> *artist in track.artists) [newArtists addObject:artist[0]];
+    BOOL complete = YES;   // a name dropped by the language rules is empty and never written
+    for (NSArray<NSString *> *artist in track.artists) { [newArtists addObject:artist[0]]; complete &= artist[0].length > 0; }
     BOOL title = JPTUpgradesName(oldName, track.name);
-    BOOL album = hadParent && track.albumURI.length && JPTUpgradesName(oldAlbum, track.albumName);
-    BOOL artists = track.artists.count && JPTUpgradesName([oldArtists componentsJoinedByString:@", "],
+    BOOL album = hadParent && track.albumURI.length && JPTUpgradesName(oldAlbum, track.albumName)
+        && (!track.appleAlbum || [oldParentURI isEqualToString:track.albumURI]);
+    BOOL artists = track.artists.count && complete && JPTUpgradesName([oldArtists componentsJoinedByString:@", "],
                                                           [newArtists componentsJoinedByString:@", "]);
     if (!title && !album && !artists && !renamedArtist) return [NSData dataWithBytes:value->data length:value->len];
     if (title) JPTWriteString(out, 2, track.name);
@@ -931,7 +953,7 @@ static NSData *JPTRewriteTrack(const JPTField *value, JPTTrackInfo *preferred) {
             NSString *oldName = nil, *uri = nil;
             BOOL parsed = JPTParseEntity(f.data, f.len, &oldName, &uri,
                                         f.field == 3 ? @"spotify:album:" : @"spotify:artist:");
-            NSString *name = f.field == 3 ? preferred.albumName : nil;
+            NSString *name = f.field == 3 && (!preferred.appleAlbum || [uri isEqualToString:preferred.albumURI]) ? preferred.albumName : nil;
             if (f.field != 3) {
                 for (NSArray<NSString *> *artist in preferred.artists) {
                     if ([artist[1] isEqualToString:uri]) { name = artist[0]; break; }
@@ -953,6 +975,7 @@ NSData *JPTRewriteResponse(NSData *body, NSSet<NSString *> *added, NSDictionary<
                            NSMutableDictionary<NSString *, NSString *> *artistNames, NSMutableArray<NSString *> *changes) {
     NSDictionary<NSString *, JPTTrackInfo *> *tracks = JPTCollectTracks(body);
     if (!tracks) return nil;
+    for (NSString *uri in tracks) for (NSArray<NSString *> *artist in tracks[uri].artists) JPTRecordLatinArtist(artist[1], artist[0]);
     NSMutableDictionary *metadata = [originals mutableCopy] ?: [NSMutableDictionary dictionary];
     NSDictionary *clientMetadata = JPTCollectMetadata(body);
     if (!clientMetadata) return nil;
@@ -962,7 +985,7 @@ NSData *JPTRewriteResponse(NSData *body, NSSet<NSString *> *added, NSDictionary<
         JPTAlbumInfo *album = [JPTAlbumInfo new];
         album.name = JPTPick(client.name, cached.name);
         album.originalTitle = JPTPick(client.originalTitle, cached.originalTitle);
-        album.canonicalURI = client.canonicalURI; album.trackURIs = client.trackURIs; metadata[uri] = album;
+        album.canonicalURI = client.canonicalURI; album.trackURIs = client.trackURIs; album.upc = client.upc; metadata[uri] = album;
     }
 
     NSMutableData *out = [NSMutableData dataWithCapacity:body.length];
@@ -1000,10 +1023,13 @@ NSData *JPTRewriteResponse(NSData *body, NSSet<NSString *> *added, NSDictionary<
                 if (kind == kKindAlbumV4 && [added containsObject:uri]) continue;
                 JPTAlbumInfo *preferred = parsed && status == 200 ? JPTPreferredAlbum(uri, metadata) : nil;
                 if (!preferred.name.length) preferred = nil;
+                // Step d: an Apple album name replaces only the name on the same URI (fields 18/19 unchanged)
+                NSString *appleAlbum = parsed && status == 200 && !JPTHasCJK(preferred.name) ? JPTAppleAlbumName(uri) : nil;
+                if (appleAlbum) { preferred = [JPTAlbumInfo new]; preferred.name = appleAlbum; }
                 NSString *oldName = nil;
                 NSData *renamed = preferred ? JPTReplaceString(value.data, value.len, 2, preferred.name, &oldName) : nil;
                 if (renamed && !JPTUpgradesName(oldName, preferred.name)) { renamed = nil; preferred = nil; }
-                if (renamed && kind == kKindAlbumV4 && preferred.originalTitle.length)
+                if (renamed && kind == kKindAlbumV4 && preferred.originalTitle.length && !appleAlbum)
                     renamed = JPTReplaceString(renamed.bytes, renamed.length, 18, preferred.originalTitle, NULL);
                 if (preferred && !renamed) [changes addObject:[NSString stringWithFormat:@"WARNING album rewrite parse failure %@", uri]];
                 NSData *entry = renamed ? JPTRewriteEntry(&af, renamed) : nil;
@@ -1018,7 +1044,7 @@ NSData *JPTRewriteResponse(NSData *body, NSSet<NSString *> *added, NSDictionary<
             if (kind == kKindTrackV4) {
                 // Drop TRACK_V4 entries that the client never asked for
                 if (uri && [added containsObject:uri]) continue;
-                JPTTrackInfo *preferred = parsed && status == 200 ? JPTNamedArtists(JPTPreferredInfoWithArtists(uri, tracks, originals, artistNames), artistNames) : nil;
+                JPTTrackInfo *preferred = parsed && status == 200 ? JPTDisplayArtists(JPTNamedArtists(JPTPreferredInfoWithArtists(uri, tracks, originals, artistNames), artistNames), tracks[uri]) : nil;
                 NSData *track = preferred ? JPTRewriteTrack(&value, preferred) : nil;
                 if (preferred && !track && !JPTIsMessage(value.data, value.len)) [changes addObject:[NSString stringWithFormat:@"WARNING track rewrite parse failure %@", uri]];
                 NSData *entry = track ? JPTRewriteEntry(&af, track) : nil;
@@ -1034,7 +1060,8 @@ NSData *JPTRewriteResponse(NSData *body, NSSet<NSString *> *added, NSDictionary<
             kept++;
             if ([uri hasPrefix:@"spotify:artist:"]) {
                 // ARTIST_V4, IdentityTrait and SimpleCardTrait (artist page header) keep the name in field 2
-                NSString *name = artistNames[uri], *oldName = nil;
+                NSString *oldName = nil;
+                NSString *name = parsed && status == 200 ? JPTArtistDisplayName(uri, artistNames[uri], JPTSubString(&value, 2)) : artistNames[uri];
                 NSData *value2 = (parsed && status == 200 && name) ? JPTReplaceString(value.data, value.len, 2, name, &oldName) : nil;
                 if (value2 && !JPTUpgradesName(oldName, name)) { value2 = nil; name = nil; }
                 if (value2 && kind == kKindSimpleCard) {
@@ -1053,7 +1080,7 @@ NSData *JPTRewriteResponse(NSData *body, NSSet<NSString *> *added, NSDictionary<
                 }
                 continue;
             }
-            JPTTrackInfo *track = (uri && kind == kKindIdentityTrait) ? JPTNamedArtists(JPTPreferredInfoWithArtists(uri, tracks, originals, artistNames), artistNames) : nil;
+            JPTTrackInfo *track = (uri && kind == kKindIdentityTrait) ? JPTDisplayArtists(JPTNamedArtists(JPTPreferredInfoWithArtists(uri, tracks, originals, artistNames), artistNames), tracks[uri]) : nil;
             NSString *oldSummary = nil;
             NSData *identity = (parsed && status == 200 && track) ? JPTRewriteIdentity(&value, track, &oldSummary) : nil;
             if (parsed && status == 200 && track && !identity) [changes addObject:[NSString stringWithFormat:@"WARNING identity rewrite parse failure %@", uri]];
@@ -1176,7 +1203,8 @@ static NSData *JPTRewriteSearchTrack(const uint8_t *p, size_t len, JPTTrackInfo 
             while (JPTNext(&tr, &tf, &tok)) {
                 NSData *replacement = nil;
                 if (tf.field == 3 && tf.wire == 2) {
-                    replacement = JPTRenameReference(&tf, info.albumName);
+                    BOOL sameAlbum = !info.appleAlbum || [JPTSubString(&tf, 1) isEqualToString:info.albumURI];
+                    replacement = sameAlbum ? JPTRenameReference(&tf, info.albumName) : nil;
                     // The original album page lists the original names; its URI follows the name
                     if (replacement && info.albumURI) replacement = JPTReplaceString(replacement.bytes, replacement.length, 1, info.albumURI, nil);
                 } else if (tf.field == 4 && tf.wire == 2) {
@@ -1225,8 +1253,10 @@ static NSData *JPTRewriteSearchAlbum(const uint8_t *p, size_t len, NSArray<NSStr
             while (JPTNext(&ar, &af, &aok)) {
                 if (af.field != 7 || af.wire != 2) continue;
                 NSString *uri = JPTSubString(&af, 1), *name = JPTSubString(&af, 2);
-                NSData *renamed = artistNames[uri] ? JPTRenameReference(&af, artistNames[uri]) : nil;
-                if (renamed && name.length) renames[name] = JPTPick(name, artistNames[uri]);
+                JPTRecordLatinArtist(uri, name);
+                NSString *display = JPTArtistDisplayName(uri, artistNames[uri], name);
+                NSData *renamed = display ? JPTRenameReference(&af, display) : nil;
+                if (renamed && name.length) renames[name] = JPTPick(name, display);
             }
             if (!aok) return nil;
             if (!renames.count) {
@@ -1242,7 +1272,8 @@ static NSData *JPTRewriteSearchAlbum(const uint8_t *p, size_t len, NSArray<NSStr
                     JPTWriteString(album, 1, subtitle);
                 } else if (af.field == 7 && af.wire == 2) {
                     NSString *uri = JPTSubString(&af, 1);
-                    NSData *renamed = artistNames[uri] ? JPTRenameReference(&af, artistNames[uri]) : nil;
+                    NSString *display = JPTArtistDisplayName(uri, artistNames[uri], JPTSubString(&af, 2));
+                    NSData *renamed = display ? JPTRenameReference(&af, display) : nil;
                     if (renamed) JPTWriteData(album, 7, renamed);
                     else JPTWriteRaw(album, &af);
                 } else {
@@ -1265,13 +1296,16 @@ NSData *JPTRewriteSearch(NSData *body, NSDictionary<NSString *, JPTTrackInfo *> 
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *albums = [NSMutableDictionary dictionary];
     for (NSString *uri in JPTSearchTracks(body)) {
         JPTTrackInfo *own = originals[uri];
-        JPTTrackInfo *info = JPTNamedArtists(JPTPreferredInfoWithArtists(uri, originals, originals, artistNames), artistNames);
+        JPTTrackInfo *info = JPTDisplayArtists(JPTNamedArtists(JPTPreferredInfoWithArtists(uri, originals, originals, artistNames), artistNames), own);
         if (!info) continue;
         preferred[uri] = info;
         JPTLearnArtists(own, info, artistNames);
         if (own.albumURI && info.albumURI && ![own.albumURI isEqualToString:info.albumURI] && info.albumName
             && JPTHasCJK(info.albumName) && !JPTHasCJK(own.albumName)) {
             albums[own.albumURI] = @[info.albumURI, info.albumName];
+        } else if (own.albumURI && !JPTHasCJK(own.albumName) && JPTAppleAlbumName(own.albumURI)) {
+            // Step d: Apple album names keep the URI
+            albums[own.albumURI] = @[own.albumURI, JPTAppleAlbumName(own.albumURI)];
         }
     }
     return JPTWalkSearch(body.bytes, body.length, 0, ^NSData *(NSString *uri, const uint8_t *p, size_t len) {
@@ -1284,12 +1318,12 @@ NSData *JPTRewriteSearch(NSData *body, NSDictionary<NSString *, JPTTrackInfo *> 
         } else if ([uri hasPrefix:@"spotify:album:"]) {
             rewritten = JPTRewriteSearchAlbum(p, len, albums[uri], artistNames);
             now = albums[uri][1];
-        } else if (artistNames[uri]) {
+        } else if (artistNames[uri] || JPTTaggedArtist(uri)) {
             JPTField f = {0};
             f.data = p;
             f.len = len;
-            rewritten = JPTRenameReference(&f, artistNames[uri]);
-            now = artistNames[uri];
+            now = JPTArtistDisplayName(uri, artistNames[uri], JPTSubString(&f, 2));
+            rewritten = JPTRenameReference(&f, now);
         }
         if (rewritten) [changes addObject:[NSString stringWithFormat:@"search %@: %@ -> %@", uri, old ?: @"", now ?: @"(artists)"]];
         return rewritten;
@@ -1306,8 +1340,9 @@ NSData *JPTRewriteSearch(NSData *body, NSDictionary<NSString *, JPTTrackInfo *> 
 static void JPTLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 #pragma mark - Original-name metadata cache
 
-// Artist names are localized by Accept-Language; zh returns the original names (ja katakanizes Chinese artists)
-static NSString *const kJPTOriginalLanguage = @"zh-Hans";
+// Album, sibling and search-track lookups carry no song language; they use the first list item
+// (zh-Hans by default: zh returns the original names, ja katakanizes Chinese artists).
+static NSString *JPTStructuralLanguage(void) { return JPTPrefs().order.firstObject ?: @"zh-Hans"; }
 
 static NSMutableDictionary<NSString *, JPTTrackInfo *> *gOriginalCache;
 
@@ -1325,7 +1360,7 @@ static void JPTCacheOriginals(NSDictionary *values) {
                 JPTAlbumInfo *album = [JPTAlbumInfo new];
                 album.name = JPTHasCJK(previous.name) ? previous.name : incoming.name;
                 album.originalTitle = JPTHasCJK(previous.originalTitle) ? previous.originalTitle : incoming.originalTitle;
-                album.canonicalURI = incoming.canonicalURI;
+                album.canonicalURI = incoming.canonicalURI; album.upc = [(JPTAlbumInfo *)incoming upc];
                 album.trackURIs = [(JPTAlbumInfo *)incoming trackURIs]; merged[uri] = album;
             } else {
                 JPTTrackInfo *info = JPTMergeInfo(incoming, previous);
@@ -1362,6 +1397,8 @@ static NSError *JPTLookupFailureError(JPTLookupFailure type, NSString *message) 
 @property (nonatomic) BOOL anonymous;
 @property (nonatomic, strong) dispatch_group_t anonymousQueries;
 @property (nonatomic, strong) NSMutableDictionary *anonymousResults;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSString *> *> *artistOrders;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *artistContexts;
 @end
 @implementation JPTResolution
 @end
@@ -1371,6 +1408,7 @@ static NSURLRequest *JPTBeginResolution(NSURLRequest *request) {
     NSURLRequest *copy = [request mutableCopy];
     JPTResolution *state = [JPTResolution new];
     state.anonymousQueries = dispatch_group_create(); state.anonymousResults = [NSMutableDictionary dictionary];
+    state.artistOrders = [NSMutableDictionary dictionary]; state.artistContexts = [NSMutableDictionary dictionary];
     objc_setAssociatedObject(copy, &kJPTResolutionKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return copy;
 }
@@ -1514,6 +1552,8 @@ static void JPTQueryAttempt(NSURLRequest *template, NSData *body, NSSet *batch, 
         }
         if (whole) [retry unionSet:batch];
         if (terminal) { JPTLog(@"lookup no retry: %@ HTTP %ld; URIs %@", JPTFailureName(failure), (long)code, batch.allObjects); JPTRecordFailure(template, failure, YES); }
+        // Embedded artist names follow the artist language rules of each track (plan section 3)
+        if (!artist) for (id value in values.allValues) JPTSanitizeArtists(value, language);
         if (!artist && values.count && !JPTResolutionFor(template).anonymous) JPTCacheOriginals(values);
         JPTLog(@"lookup %@: %lu requested, %lu returned, status %ld, complete %d", language, (unsigned long)batch.count,
                (unsigned long)values.count, (long)code, failure == nil);
@@ -1619,7 +1659,7 @@ static void JPTFetchSiblingBatches(NSURLRequest *template, NSData *body, NSSet *
     NSError *stopped = JPTStopped(template); if (stopped) { done(stopped); return; }
     NSArray *uris = [wanted.allObjects sortedArrayUsingSelector:@selector(compare:)];
     if (uris.count <= kJPTLookupBatchSize) {
-        JPTFetchQueryBatches(template, body, uris, 0, kJPTOriginalLanguage, NO, [NSMutableDictionary dictionary],
+        JPTFetchQueryBatches(template, body, uris, 0, JPTStructuralLanguage(), NO, [NSMutableDictionary dictionary],
             ^(NSDictionary *values, NSError *error) { done(error); });
         return;
     }
@@ -1629,7 +1669,7 @@ static void JPTFetchSiblingBatches(NSURLRequest *template, NSData *body, NSSet *
         NSNumber *index = @(offset);
         NSSet *batch = [NSSet setWithArray:[uris subarrayWithRange:NSMakeRange(offset, MIN(kJPTLookupBatchSize, uris.count - offset))]];
         dispatch_group_enter(group);
-        JPTFetchQueryBatch(template, body, batch, kJPTOriginalLanguage, NO, ^(NSDictionary *values, NSError *error) {
+        JPTFetchQueryBatch(template, body, batch, JPTStructuralLanguage(), NO, ^(NSDictionary *values, NSError *error) {
             if (error) { @synchronized (failures) { failures[index] = error; } }
             dispatch_group_leave(group);
         });
@@ -1640,9 +1680,54 @@ static void JPTFetchSiblingBatches(NSURLRequest *template, NSData *body, NSSet *
     });
 }
 
-static void JPTFetchOriginals(NSURLRequest *template, NSData *body, NSSet *uris, void (^done)(NSError *)) {
+static void JPTFetchOriginalsIn(NSURLRequest *template, NSData *body, NSSet *uris, NSString *language, void (^done)(NSError *)) {
     JPTFetchQueryBatches(template, body, [uris.allObjects sortedArrayUsingSelector:@selector(compare:)], 0,
-        kJPTOriginalLanguage, NO, [NSMutableDictionary dictionary], ^(NSDictionary *values, NSError *error) { done(error); });
+        language, NO, [NSMutableDictionary dictionary], ^(NSDictionary *values, NSError *error) { done(error); });
+}
+
+static void JPTFetchOriginals(NSURLRequest *template, NSData *body, NSSet *uris, void (^done)(NSError *)) {
+    JPTFetchOriginalsIn(template, body, uris, JPTStructuralLanguage(), done);
+}
+
+// Track lookups grouped by query language (list item -> URIs); groups run side by side under the global limit.
+static void JPTFetchOriginalGroups(NSURLRequest *template, NSData *body, NSDictionary<NSString *, NSSet *> *groups, void (^done)(NSError *)) {
+    if (!groups.count) { done(nil); return; }
+    if (!JPTResolutionFor(template)) template = JPTBeginResolution(template);
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableDictionary<NSString *, NSError *> *failures = [NSMutableDictionary dictionary];
+    for (NSString *language in groups) {
+        dispatch_group_enter(group);
+        JPTFetchOriginalsIn(template, body, groups[language], language, ^(NSError *error) {
+            if (error) { @synchronized (failures) { failures[language] = error; } }
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *first = [[failures.allKeys sortedArrayUsingSelector:@selector(compare:)] firstObject];
+        done(first ? failures[first] : nil);
+    });
+}
+
+// Tracks whose own lookup or canonical release is still needed, grouped by the track's title language.
+// clientItem is the list item the client's own response is in (nil when it is in none); with checkClient off
+// only tracks missing from both dictionaries are fetched (search).
+static NSDictionary<NSString *, NSSet *> *JPTMissingOriginalGroups(NSDictionary<NSString *, JPTTrackInfo *> *tracks, NSSet<NSString *> *uris,
+                                                                  NSDictionary<NSString *, JPTTrackInfo *> *originals, NSString *clientItem, BOOL checkClient) {
+    JPTLanguagePrefs *prefs = JPTPrefs();
+    NSMutableDictionary<NSString *, NSMutableSet *> *groups = [NSMutableDictionary dictionary];
+    void (^add)(NSString *, NSString *) = ^(NSString *language, NSString *uri) {
+        if (!groups[language]) groups[language] = [NSMutableSet set];
+        [groups[language] addObject:uri];
+    };
+    for (NSString *uri in uris) {
+        JPTTrackInfo *own = tracks[uri] ?: originals[uri];
+        NSString *language = JPTTitleLanguage(own.performanceLanguages, prefs);
+        BOOL need = checkClient && !(clientItem && JPTLanguagesCompatible(clientItem, language));
+        if ((need || !tracks[uri]) && !originals[uri]) add(language, uri);
+        NSString *canonical = JPTRomanizedCanonical(uri, own);
+        if (canonical && !originals[canonical]) add(language, canonical);
+    }
+    return groups;
 }
 
 // Resolve one server-provided album association, then fetch only its bounded track set.
@@ -1838,38 +1923,96 @@ static void JPTFetchArtistLanguage(NSURLRequest *template, NSData *body, NSSet *
         language, YES, [NSMutableDictionary dictionary], done);
 }
 
-static void JPTFetchArtistOriginals(NSURLRequest *template, NSData *body, NSSet *uris, void (^done)(NSError *)) {
+// One language round: each pending artist is queried in its order[index]. An acceptable name is adopted; a Latin or
+// rejected name moves on to the next language; an empty or missing result stops (no change). The last round marks
+// artists with a result as checked. With the default list and "follow list order" on this is the earlier
+// zh-Hans then ja lookup.
+static void JPTArtistRound(NSURLRequest *template, NSData *body, NSDictionary<NSString *, NSArray *> *pending,
+                           NSDictionary<NSString *, NSNumber *> *contexts, NSUInteger index, NSError *earlier, void (^done)(NSError *)) {
+    NSMutableDictionary<NSString *, NSMutableSet *> *groups = [NSMutableDictionary dictionary];
+    for (NSString *uri in pending) {
+        NSString *code = pending[uri][index];
+        if (!groups[code]) groups[code] = [NSMutableSet set];
+        [groups[code] addObject:uri];
+    }
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableDictionary *results = [NSMutableDictionary dictionary], *failures = [NSMutableDictionary dictionary];
+    for (NSString *code in groups) {
+        dispatch_group_enter(group);
+        JPTFetchArtistLanguage(template, body, groups[code], code, ^(NSDictionary *values, NSError *error) {
+            @synchronized (results) { results[code] = values ?: @{}; if (error) failures[code] = error; }
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *firstFailure = [[failures.allKeys sortedArrayUsingSelector:@selector(compare:)] firstObject];
+        NSError *error = earlier ?: (firstFailure ? failures[firstFailure] : nil);
+        if (JPTStopped(template)) { done(JPTStopped(template)); return; }
+        JPTLanguagePrefs *prefs = JPTPrefs();
+        NSMutableDictionary *adopted = [NSMutableDictionary dictionary], *next = [NSMutableDictionary dictionary];
+        @synchronized (JPTStorageLock()) {
+            for (NSString *uri in pending) {
+                NSArray *order = pending[uri]; NSString *code = order[index], *value = results[code][uri];
+                if (!value) continue;
+                BOOL last = index + 1 == order.count;
+                JPTTrackLanguage context = [contexts[uri] integerValue];
+                if (last) [gArtistChecked addObject:uri];
+                if (!value.length) continue;
+                if (JPTAcceptsSpotifyName(value, code, context == JPTTrackLanguageKo, prefs)) {
+                    // The first round adopts unconditionally, as the zh-Hans lookup did; later rounds keep a known name.
+                    if (index == 0 || !gArtistNames[uri]) adopted[uri] = value;
+                    JPTRecordArtistAlternates(uri, @[value]);
+                    if (JPTIsTagged(context) && !prefs.strictOrder) JPTRecordTaggedArtist(uri, value);
+                } else if (!last) next[uri] = order;
+            }
+            if (gArtistChecked.count > 5000) [gArtistChecked removeAllObjects];
+        }
+        JPTMergeArtistNames(adopted);
+        if (next.count) JPTArtistRound(template, body, next, contexts, index + 1, error, done);
+        else done(error);
+    });
+}
+
+// contexts: artist URI -> song language (JPTTrackLanguage) that orders its lookup languages.
+static void JPTFetchArtistContexts(NSURLRequest *template, NSData *body, NSDictionary<NSString *, NSNumber *> *contexts, void (^done)(NSError *)) {
     if (!JPTResolutionFor(template)) template = JPTBeginResolution(template);
     NSError *stopped = JPTStopped(template); if (stopped) { done(stopped); return; }
-    NSMutableSet *missing = [NSMutableSet set];
+    JPTLanguagePrefs *prefs = JPTPrefs();
+    NSMutableDictionary *pending = [NSMutableDictionary dictionary], *orders = [NSMutableDictionary dictionary];
     @synchronized (JPTStorageLock()) {
-        for (NSString *uri in uris) if (!gArtistNames[uri] && ![gArtistChecked containsObject:uri]) [missing addObject:uri];
-    }
-    if (!missing.count) { done(nil); return; }
-    JPTFetchArtistLanguage(template, body, missing, kJPTOriginalLanguage, ^(NSDictionary *zh, NSError *zhError) {
-        if (JPTStopped(template)) { done(JPTStopped(template)); return; }
-        NSMutableDictionary *preferred = [NSMutableDictionary dictionary];
-        NSMutableSet *japanese = [NSMutableSet set];
-        for (NSString *uri in missing) {
-            if (JPTHasCJK(zh[uri])) preferred[uri] = zh[uri];
-            else if ([zh[uri] length]) [japanese addObject:uri];
+        for (NSString *uri in contexts) {
+            orders[uri] = JPTArtistLanguageOrder([contexts[uri] integerValue], prefs);
+            if (!gArtistNames[uri] && ![gArtistChecked containsObject:uri]) pending[uri] = orders[uri];
         }
-        JPTMergeArtistNames(preferred);
-        if (!japanese.count) { done(zhError); return; }
-        JPTFetchArtistLanguage(template, body, japanese, @"ja", ^(NSDictionary *ja, NSError *error) {
-            NSMutableDictionary *names = [NSMutableDictionary dictionary];
-            @synchronized (JPTStorageLock()) {
-                for (NSString *uri in japanese) {
-                    if (!ja[uri]) continue;
-                    [gArtistChecked addObject:uri];
-                    if (!gArtistNames[uri] && JPTJapaneseNameCandidate(ja[uri])) names[uri] = ja[uri];
-                }
-                if (gArtistChecked.count > 5000) [gArtistChecked removeAllObjects];
-            }
-            JPTMergeArtistNames(names);
-            done(zhError ?: error);
-        });
-    });
+    }
+    JPTResolution *state = JPTResolutionFor(template);
+    @synchronized (state) { [state.artistOrders addEntriesFromDictionary:orders]; [state.artistContexts addEntriesFromDictionary:contexts]; }
+    if (!pending.count) { done(nil); return; }
+    JPTArtistRound(template, body, pending, contexts, 0, nil, done);
+}
+
+static void JPTFetchArtistOriginals(NSURLRequest *template, NSData *body, NSSet *uris, void (^done)(NSError *)) {
+    NSMutableDictionary *contexts = [NSMutableDictionary dictionary];
+    for (NSString *uri in uris) contexts[uri] = @(JPTTrackLanguageNone);
+    JPTFetchArtistContexts(template, body, contexts, done);
+}
+
+// Artists still needing a lookup, with the language of the song they appear in; language-tagged songs win.
+static NSDictionary<NSString *, NSNumber *> *JPTResolutionArtistContexts(NSDictionary *all, NSSet *uris, NSSet *pageArtists) {
+    NSMutableDictionary<NSString *, NSNumber *> *contexts = [NSMutableDictionary dictionary];
+    void (^add)(NSString *, JPTTrackLanguage) = ^(NSString *artist, JPTTrackLanguage language) {
+        NSNumber *old = contexts[artist];
+        if (!old || (!JPTIsTagged(old.integerValue) && JPTIsTagged(language))) contexts[artist] = @(language);
+    };
+    for (NSString *uri in pageArtists) add(uri, JPTTrackLanguageNone);
+    for (NSString *uri in uris) {
+        JPTTrackInfo *own = all[uri];
+        if (!own) continue;
+        JPTTrackLanguage language = [own isKindOfClass:JPTAlbumInfo.class] ? JPTTrackLanguageNone : JPTTrackLanguageOf(own.performanceLanguages);
+        for (NSArray *artist in own.artists) if (!JPTHasCJK(artist[0])) add(artist[1], language);
+        for (NSArray *artist in JPTSelectedOriginal(uri, own, all, all).artists) if (!JPTHasCJK(artist[0])) add(artist[1], language);
+    }
+    return contexts;
 }
 
 static BOOL JPTKnowsAnyArtist(NSSet<NSString *> *uris) {
@@ -1907,6 +2050,8 @@ static BOOL JPTTemplate(NSURLRequest *auth, NSURLRequest **request, NSData **bod
     }
 }
 
+#include "JPTAppleNames.m"
+
 #pragma mark - Hooks
 
 @interface JPTTaskState : NSObject
@@ -1915,7 +2060,7 @@ static BOOL JPTTemplate(NSURLRequest *auth, NSURLRequest **request, NSData **bod
 @property (nonatomic, strong) NSSet<NSString *> *artistURIs;
 @property (nonatomic) BOOL search;
 @property (nonatomic) BOOL credits;
-@property (nonatomic) BOOL clientIsOriginalLanguage;
+@property (nonatomic, copy) NSString *clientItem;   // list item of the client's Accept-Language, or nil
 @property (nonatomic, strong) NSData *body;
 @property (nonatomic, strong) NSMutableData *buffer;
 @property (nonatomic) BOOL done;
@@ -1947,8 +2092,8 @@ static NSString *JPTKindSummary(NSDictionary<NSNumber *, NSNumber *> *counts) {
     return [parts componentsJoinedByString:@","];
 }
 
-// Whether the client's own response already carries original-language names
-static BOOL JPTIsOriginalLanguage(NSString *acceptLanguage) {
+// The list item the client's own response is in (nil when none)
+static NSString *JPTClientLanguage(NSString *acceptLanguage) {
     static NSMutableSet<NSString *> *seen;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1960,9 +2105,9 @@ static BOOL JPTIsOriginalLanguage(NSString *acceptLanguage) {
         first = ![seen containsObject:value];
         [seen addObject:value];
     }
-    BOOL original = [[value lowercaseString] hasPrefix:@"zh"];
-    if (first) JPTLog(@"client accept-language %@ (original language: %d)", value, original);
-    return original;
+    NSString *item = JPTClientItem(acceptLanguage);
+    if (first) JPTLog(@"client accept-language %@ (list item: %@)", value, item ?: @"none");
+    return item;
 }
 
 static BOOL JPTIsSearch(NSURLRequest *request) {
@@ -2008,7 +2153,7 @@ static NSURLRequest *JPTPrepareRequest(NSURLSession *session, NSURLRequest *requ
     state.added = uris;
     state.traitTracks = traitTracks;
     state.artistURIs = artists;
-    state.clientIsOriginalLanguage = JPTIsOriginalLanguage([request valueForHTTPHeaderField:@"Accept-Language"]);
+    state.clientItem = JPTClientLanguage([request valueForHTTPHeaderField:@"Accept-Language"]);
     state.body = augmented ?: body;
     state.buffer = [NSMutableData data];
     *stateOut = state;
@@ -2085,17 +2230,19 @@ static void JPTFinishSearch(NSURLSession *session, NSURLRequest *searchRequest, 
         else complete();
     };
     void (^resolveArtists)(NSError *) = ^(NSError *error) {
-        NSSet *artists = JPTResolutionArtists(JPTOriginalSnapshot(), uris);
-        JPTFetchArtistOriginals(template, templateBody, artists, ^(NSError *artistError) {
-            NSMutableSet *targets = [uris mutableCopy]; [targets unionSet:artists];
-            JPTFinishAnonymousQueries(template, targets, ^{ onQueue(artistError); });
+        NSDictionary *contexts = JPTResolutionArtistContexts(JPTOriginalSnapshot(), uris, nil);
+        JPTFetchArtistContexts(template, templateBody, contexts, ^(NSError *artistError) {
+            NSMutableSet *targets = [uris mutableCopy]; [targets addObjectsFromArray:contexts.allKeys];
+            JPTFinishAnonymousQueries(template, targets, ^{ JPTAppleStep(uris, @{}, ^{ onQueue(artistError); }); });
         }); };
     void (^resolveAlbums)(NSError *) = ^(NSError *error) {
         JPTFetchAlbumOriginals(template, templateBody, uris, resolveArtists); };
     void (^canonicals)(NSError *) = ^(NSError *error) {
+        // Search tracks are fetched once in the first list item (their language is unknown before that);
+        // canonical releases follow the source track's title language.
         NSDictionary<NSString *, JPTTrackInfo *> *snapshot = JPTOriginalSnapshot();
-        NSSet<NSString *> *missing = JPTMissingOriginals(snapshot, uris, snapshot, NO);
-        if (missing.count) JPTFetchOriginals(template, templateBody, missing, resolveAlbums);
+        NSDictionary *missing = JPTMissingOriginalGroups(snapshot, uris, snapshot, nil, NO);
+        if (missing.count) JPTFetchOriginalGroups(template, templateBody, missing, resolveAlbums);
         else resolveAlbums(nil);
     };
     NSDictionary<NSString *, JPTTrackInfo *> *snapshot = JPTOriginalSnapshot();
@@ -2216,10 +2363,22 @@ static void JPTHookDelegate(NSString *name) {
             if (!tracks) { deliver(payload, nil); return; }
         }
         NSURLRequest *template = JPTBeginResolution(task.currentRequest ?: task.originalRequest);
-        BOOL clientOriginal = state.clientIsOriginalLanguage;
-        if (clientOriginal && tracks.count) {
-            JPTCacheOriginals(tracks);
+        NSString *clientItem = state.clientItem;
+        if (clientItem && tracks.count) {
+            // The client's own tracks count as a lookup only when they are in the track's title language
+            NSMutableDictionary *usable = [NSMutableDictionary dictionary];
+            JPTLanguagePrefs *prefs = JPTPrefs();
+            for (NSString *uri in tracks) {
+                JPTTrackInfo *info = tracks[uri];
+                BOOL album = [info isKindOfClass:JPTAlbumInfo.class];
+                if (!album && !JPTLanguagesCompatible(clientItem, JPTTitleLanguage(info.performanceLanguages, prefs))) continue;
+                if (album && !JPTLanguagesCompatible(clientItem, JPTStructuralLanguage())) continue;
+                if (!album) { info = JPTCopyInfo(info); JPTSanitizeArtists(info, clientItem); }
+                usable[uri] = info;
+            }
+            if (usable.count) JPTCacheOriginals(usable);
         }
+        for (NSString *uri in tracks) for (NSArray<NSString *> *artist in tracks[uri].artists) JPTRecordLatinArtist(artist[1], artist[0]);
         NSDictionary<NSString *, JPTTrackInfo *> *(^originals)(void) = ^NSDictionary<NSString *, JPTTrackInfo *> *{
             return JPTOriginalSnapshot();
         };
@@ -2241,7 +2400,7 @@ static void JPTHookDelegate(NSString *name) {
                 deliver((JPTCombineTitles() ? JPTPresentResponseTitles(patched ?: payload) : nil) ?: patched ?: payload, nil);
             else deliver(nil, [NSError errorWithDomain:@"JPOriginalTitles.Storage" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not persist name changes"}]);
         };
-        NSSet<NSString *> *missing = tracks ? JPTMissingOriginals(tracks, state.traitTracks, originals(), !clientOriginal) : nil;
+        NSDictionary<NSString *, NSSet *> *missing = tracks ? JPTMissingOriginalGroups(tracks, state.traitTracks, originals(), clientItem, YES) : nil;
         // Deliver later on the delegate queue once original-name metadata is fetched
         NSOperationQueue *queue = session.delegateQueue;
         void (^onQueue)(NSError *) = ^(NSError *error) {
@@ -2250,24 +2409,22 @@ static void JPTHookDelegate(NSString *name) {
             if (queue) [queue addOperationWithBlock:complete]; else complete();
         };
         void (^resolveArtists)(NSError *) = ^(NSError *error) {
-            NSMutableSet *artists = [state.artistURIs mutableCopy] ?: [NSMutableSet set];
-            [artists unionSet:JPTResolutionArtists(originals(), state.traitTracks)];
-            JPTFetchArtistOriginals(template, state.body, artists, ^(NSError *artistError) {
-                NSMutableSet *targets = [state.traitTracks mutableCopy]; [targets unionSet:artists];
-                JPTFinishAnonymousQueries(template, targets, ^{ onQueue(artistError); });
+            NSDictionary *contexts = JPTResolutionArtistContexts(originals(), state.traitTracks, state.artistURIs);
+            JPTFetchArtistContexts(template, state.body, contexts, ^(NSError *artistError) {
+                NSMutableSet *targets = [state.traitTracks mutableCopy]; [targets addObjectsFromArray:contexts.allKeys];
+                JPTFinishAnonymousQueries(template, targets, ^{
+                    // Step d runs last and never fails the response
+                    JPTAppleStep(state.traitTracks, tracks, ^{ onQueue(artistError); });
+                });
             });
         };
         void (^resolveAlbums)(NSError *) = ^(NSError *error) {
             JPTFetchAlbumOriginals(template, state.body, state.traitTracks, resolveArtists); };
         if (!missing.count) { resolveAlbums(nil); return; }
-        JPTFetchOriginals(template, state.body, missing, ^(NSError *error) {
+        JPTFetchOriginalGroups(template, state.body, missing, ^(NSError *error) {
             NSDictionary *snapshot = originals();
-            NSMutableSet *canonicals = [NSMutableSet set];
-            for (NSString *uri in state.traitTracks) {
-                NSString *canonical = JPTRomanizedCanonical(uri, tracks[uri] ?: snapshot[uri]);
-                if (canonical && !snapshot[canonical]) [canonicals addObject:canonical];
-            }
-            if (canonicals.count) JPTFetchOriginals(template, state.body, canonicals, resolveAlbums);
+            NSDictionary *canonicals = JPTMissingOriginalGroups(snapshot, state.traitTracks, snapshot, nil, NO);
+            if (canonicals.count) JPTFetchOriginalGroups(template, state.body, canonicals, resolveAlbums);
             else resolveAlbums(nil);
         });
     }));

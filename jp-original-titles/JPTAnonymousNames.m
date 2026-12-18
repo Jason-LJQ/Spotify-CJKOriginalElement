@@ -13,7 +13,7 @@ static NSDictionary *JPTAnonymousResolvedValues(NSDictionary *primary, NSDiction
             if (JPTHasCJK(previous.name) || !JPTHasCJK(candidate.name) || !source) continue;
             JPTAlbumInfo *album = [JPTAlbumInfo new];
             album.name = candidate.name; album.originalTitle = JPTPick(source.originalTitle, candidate.originalTitle);
-            album.canonicalURI = source.canonicalURI; album.trackURIs = source.trackURIs; accepted[uri] = album;
+            album.canonicalURI = source.canonicalURI; album.trackURIs = source.trackURIs; album.upc = source.upc; accepted[uri] = album;
         } else if ([uri hasPrefix:@"spotify:track:"]) {
             JPTTrackInfo *source = primary[uri] ?: values[uri];
             JPTTrackInfo *previous = JPTPreferredInfo(uri, primary, primary);
@@ -68,19 +68,37 @@ static void JPTFinishAnonymousQueries(NSURLRequest *owner, NSSet *uris, void (^d
     }
     if (!unresolved) { done(); return; }
     dispatch_group_notify(state.anonymousQueries, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSDictionary *zh, *ja;
+        NSDictionary *results, *orders, *contexts;
         @synchronized (state) {
-            zh = [state.anonymousResults[kJPTOriginalLanguage] copy] ?: @{};
-            ja = [state.anonymousResults[@"ja"] copy] ?: @{};
+            results = [state.anonymousResults copy] ?: @{};
+            orders = [state.artistOrders copy] ?: @{}; contexts = [state.artistContexts copy] ?: @{};
         }
+        JPTLanguagePrefs *prefs = JPTPrefs();
+        NSMutableArray *languages = [prefs.order mutableCopy];
+        for (NSString *language in [results.allKeys sortedArrayUsingSelector:@selector(compare:)])
+            if (![languages containsObject:language]) [languages addObject:language];
         NSMutableDictionary *metadata = [NSMutableDictionary dictionary], *names = [NSMutableDictionary dictionary];
+        NSMutableSet *artists = [NSMutableSet set];
         NSDictionary *known = JPTArtistNamesSnapshot();
-        for (NSString *uri in zh) {
-            id value = zh[uri];
-            if ([value isKindOfClass:JPTTrackInfo.class]) metadata[uri] = value;
-            else if (!JPTHasCJK(known[uri]) && JPTHasCJK(value)) names[uri] = value;
+        // Track lookups: each URI was queried in one language; the list order settles any overlap.
+        for (NSString *language in languages) for (NSString *uri in results[language]) {
+            id value = results[language][uri];
+            if ([value isKindOfClass:JPTTrackInfo.class]) { if (!metadata[uri]) metadata[uri] = value; }
+            else if ([value isKindOfClass:NSString.class]) [artists addObject:uri];
         }
-        for (NSString *uri in ja) if (!JPTHasCJK(known[uri]) && !names[uri] && JPTJapaneseNameCandidate(ja[uri])) names[uri] = ja[uri];
+        // Artist lookups: the first acceptable name in the artist's language order.
+        for (NSString *uri in artists) {
+            if (JPTHasCJK(known[uri])) continue;
+            JPTTrackLanguage context = [contexts[uri] integerValue];
+            for (NSString *language in orders[uri] ?: prefs.order) {
+                id value = results[language][uri];
+                if (![value isKindOfClass:NSString.class] || !JPTAcceptsSpotifyName(value, language, context == JPTTrackLanguageKo, prefs)) continue;
+                names[uri] = value;
+                JPTRecordArtistAlternates(uri, @[value]);
+                if (JPTIsTagged(context) && !prefs.strictOrder) JPTRecordTaggedArtist(uri, value);
+                break;
+            }
+        }
         JPTCacheOriginals(JPTAnonymousResolvedValues(JPTOriginalSnapshot(), metadata, [NSSet setWithArray:metadata.allKeys]));
         JPTMergeArtistNames(names);
         done();

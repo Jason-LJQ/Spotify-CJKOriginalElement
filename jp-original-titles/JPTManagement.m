@@ -13,8 +13,8 @@ static NSString *const kJPTLoggingKey = @"JPOriginalTitlesLoggingEnabled";
 static NSString *const kJPTResetRequestKey = @"JPOriginalTitlesResetRequest";
 static NSString *const kJPTLastResetKey = @"JPOriginalTitlesLastReset";
 static NSString *const kJPTMetadataPromptKey = @"JPOriginalTitlesMetadataPromptOffered";
-static NSString *const kJPTBuild = @"v7.2";
-static NSString *const kJPTBuildID = @"20261027-v72";
+static NSString *const kJPTBuild = @"v8.0.0";
+static NSString *const kJPTBuildID = @"20261218-v800";
 static const NSUInteger kJPTLogLimit = 1024 * 1024;
 static atomic_bool gJPTLogging;
 static atomic_bool gJPTStrict;
@@ -172,6 +172,11 @@ static NSString *JPTDiagnosticSummary(void) {
     [lines addObject:JPTStrictSummary()];
     [lines addObject:[NSString stringWithFormat:@"Combined titles: %@", JPTCombineTitles() ? @"on" : @"off"]];
     [lines addObject:[NSString stringWithFormat:@"Combined Credits artists: %@", JPTCombineCreditArtists() ? @"on" : @"off"]];
+    JPTLanguagePrefs *prefs = JPTPrefs();
+    [lines addObject:[NSString stringWithFormat:@"Languages: %@ (%@)", JPTLanguageSummary(prefs), [prefs.order componentsJoinedByString:@","]]];
+    [lines addObject:[NSString stringWithFormat:@"Apple Music lookup: %@; follow list order: %@; other-language songs: %@; brackets: %@; transcriptions: %@",
+        prefs.apple ? @"on" : @"off", prefs.strictOrder ? @"on" : @"off", prefs.foreignTracks ? @"on" : @"off",
+        prefs.bracket ? @"on" : @"off", prefs.transcriptions ? @"on" : @"off"]];
     [lines addObject:[NSString stringWithFormat:@"Logging: %@", atomic_load(&gJPTLogging) ? @"on" : @"off"]];
     [lines addObject:JPTStorageSummary()];
     [lines addObject:[@"Plugin database: " stringByAppendingString:JPTStoragePath()]];
@@ -394,11 +399,74 @@ static void JPTInstallMetadataPrompt(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ JPTScheduleMetadataPrompt(); });
 }
 
+// Language list: drag to reorder, tap to check; at least one item stays checked.
+@interface JPTLanguageListController : UITableViewController
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *items;
+@property (nonatomic, copy) void (^changed)(void);
+@end
+
+@implementation JPTLanguageListController
+- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Languages";
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.items = [NSMutableArray array];
+    for (NSDictionary *item in JPTValidLanguageList([NSUserDefaults.standardUserDefaults objectForKey:kJPTLanguageListKey]))
+        [self.items addObject:[item mutableCopy]];
+    self.tableView.editing = YES;
+    self.tableView.allowsSelectionDuringEditing = YES;
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.items.count; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"Each item is a Spotify lookup language and an Apple Music storefront. Drag to change the order; tap to turn an item on or off. At least one item stays on. Unless Follow List Order is on, songs tagged Japanese, Chinese or Korean use their own language first.";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    NSDictionary *item = self.items[index.row];
+    BOOL on = [item[@"enabled"] boolValue];
+    cell.textLabel.text = JPTLanguageTitle(item[@"code"]);
+    cell.textLabel.textColor = on ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+    UIImageView *mark = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle"]];
+    mark.tintColor = on ? [UIColor systemGreenColor] : [UIColor tertiaryLabelColor];
+    cell.imageView.image = mark.image; cell.imageView.tintColor = mark.tintColor;
+    cell.accessibilityIdentifier = [@"jpt.language." stringByAppendingString:item[@"code"]];
+    cell.accessibilityValue = on ? @"On" : @"Off";
+    cell.showsReorderControl = YES;
+    return cell;
+}
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)index { return UITableViewCellEditingStyleNone; }
+- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)index { return NO; }
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)index { return YES; }
+- (void)save {
+    JPTSaveLanguageSetting(NSUserDefaults.standardUserDefaults, kJPTLanguageListKey, [self.items copy]);
+    if (self.changed) self.changed();
+}
+- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to {
+    NSMutableDictionary *item = self.items[from.row];
+    [self.items removeObjectAtIndex:from.row]; [self.items insertObject:item atIndex:to.row];
+    [self save];
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)index {
+    [tableView deselectRowAtIndexPath:index animated:YES];
+    NSMutableDictionary *item = self.items[index.row];
+    BOOL on = [item[@"enabled"] boolValue];
+    NSUInteger enabled = 0;
+    for (NSDictionary *other in self.items) enabled += [other[@"enabled"] boolValue];
+    if (on && enabled == 1) return;
+    item[@"enabled"] = @(!on);
+    [self save];
+    [tableView reloadRowsAtIndexPaths:@[index] withRowAnimation:UITableViewRowAnimationNone];
+}
+@end
+
 @interface JPTManagementController : UITableViewController
 @property (nonatomic) BOOL resetPlugin;
 @property (nonatomic) BOOL resetMetadata;
 @property (nonatomic) BOOL resetPlayback;
 @end
+
+static char kJPTSettingKey;
 
 @implementation JPTManagementController
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
@@ -416,11 +484,12 @@ static void JPTInstallMetadataPrompt(void) {
     self.navigationItem.rightBarButtonItem.enabled = self.resetPlugin || self.resetMetadata || self.resetPlayback;
     [self.tableView reloadData];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 4 : section == 1 ? 4 : section == 2 ? 3 : 2; }
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return @[@"Status", @"Diagnostics", @"Reset Options", @"Name Display"][section]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 4 : section == 1 ? 4 : section == 2 ? 3 : section == 3 ? 2 : 6; }
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return @[@"Status", @"Diagnostics", @"Reset Options", @"Name Display", @"Original Names"][section]; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) return @"Logging is off by default. Logs may include track names and URIs. No authentication tokens or full responses are recorded. Two log files are retained, up to 1 MB each.";
+    if (section == 4) return @"Changes apply to new lookups at once. Names Spotify and the plugin already stored keep the previous result, so the matching resets are selected for you: tap Apply to reset, or deselect them.";
     if (section == 2) return @"Select independent reset options, then tap Apply. Apply saves the request and closes the app immediately. Reopen Spotify to complete the reset. Metadata reset requires online resync and may discard unsynced offline changes. Playback resume reset deletes the saved queue and position without a backup. Select both metadata and playback resume resets to fix stale restored titles. Login, settings and audio files are kept.";
     return nil;
 }
@@ -456,6 +525,33 @@ static void JPTInstallMetadataPrompt(void) {
             UISwitch *toggle = [UISwitch new]; toggle.on = JPTStrictMode(); toggle.accessibilityIdentifier = @"jpt.strict";
             [toggle addTarget:self action:@selector(strictChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
         } else cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    } else if (index.section == 4) {
+        JPTLanguagePrefs *prefs = JPTPrefs();
+        if (index.row == 1) {
+            cell.textLabel.text = @"Languages";
+            cell.detailTextLabel.text = JPTLanguageSummary(prefs);
+            cell.accessibilityIdentifier = @"jpt.languages";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            return cell;
+        }
+        NSArray *keys = @[kJPTAppleLookupKey, @"", kJPTStrictOrderKey, kJPTForeignTracksKey, kJPTBracketNamesKey, kJPTTranscriptionsKey];
+        NSArray *titles = @[@"Apple Music Lookup", @"", @"Follow List Order", @"Check Songs Tagged in Other Languages",
+                            @"Add Other Names in Brackets", @"Accept Transcriptions"];
+        NSArray *details = @[
+            @"When Spotify has no original name, look up the song by ISRC and its artists in Apple Music. Sends ISRCs and Apple artist IDs to Apple; nothing about your account.",
+            @"",
+            @"Use the list order for every song. When off, songs tagged Japanese, Chinese or Korean use that language first. When on and Chinese comes first, Japanese artists may show Chinese names.",
+            @"Songs tagged English or another language take only Chinese names with Han characters from Apple Music, and only from artists with Chinese, Japanese or Korean songs. Needs a Chinese item in the list.",
+            @"Show another name in brackets after an artist name, such as カノエラナ（鹿江罗奈）, or the name Spotify showed when there is no other and the name has no Han characters, such as ツユ（TUYU）.",
+            @"Accept katakana-only and Hangul-only names without language evidence. Western artists and songs may then show transcriptions."];
+        BOOL values[6] = {prefs.apple, NO, prefs.strictOrder, prefs.foreignTracks, prefs.bracket, prefs.transcriptions};
+        cell.textLabel.text = titles[index.row]; cell.detailTextLabel.text = details[index.row];
+        NSString *identifier = [@"jpt.names." stringByAppendingString:@[@"apple", @"", @"strict", @"foreign", @"bracket", @"transcriptions"][index.row]];
+        cell.accessibilityIdentifier = identifier;
+        UISwitch *toggle = [UISwitch new]; toggle.on = values[index.row]; toggle.accessibilityIdentifier = identifier;
+        toggle.tag = index.row; objc_setAssociatedObject(toggle, &kJPTSettingKey, keys[index.row], OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [toggle addTarget:self action:@selector(nameSettingChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
     } else if (index.section == 3 && index.row == 1) {
         cell.textLabel.text = @"Show Original and Previous Artist Names in Credits";
         cell.detailTextLabel.text = @"Show renamed Credits artists as Original name\uFF5CPrevious name. Turn off to show only the original name.";
@@ -506,6 +602,16 @@ static void JPTInstallMetadataPrompt(void) {
     self.resetMetadata = YES; [self refresh];
     [self message:@"Credits Display Changed" body:@"New Credits use this setting now. Credits cached by Spotify keep the previous display until its metadata is reset. Reset Spotify Metadata is selected: tap Apply to reset, or deselect it to keep the cache."];
 }
+- (void)nameSettingChanged:(UISwitch *)toggle {
+    NSString *key = objc_getAssociatedObject(toggle, &kJPTSettingKey);
+    JPTSaveLanguageSetting([NSUserDefaults standardUserDefaults], key, @(toggle.on));
+    [self preselectFor:key];
+}
+- (void)preselectFor:(NSString *)key {
+    self.resetMetadata = YES;
+    if (JPTSettingPreselectsPluginReset(key)) self.resetPlugin = YES;
+    [self refresh];
+}
 - (void)apply {
     if (!self.resetPlugin && !self.resetMetadata && !self.resetPlayback) return;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -550,6 +656,13 @@ static void JPTInstallMetadataPrompt(void) {
             [[NSFileManager defaultManager] removeItemAtPath:[JPTLogPath() stringByAppendingString:@".1"] error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{ [self message:@"Logs Cleared" body:@"The diagnostic logging setting is unchanged."]; });
         });
+    }
+    if (index.section == 4 && index.row == 1) {
+        JPTLanguageListController *list = [JPTLanguageListController new];
+        __weak JPTManagementController *weakSelf = self;
+        list.changed = ^{ [weakSelf preselectFor:kJPTLanguageListKey]; };
+        [self.navigationController pushViewController:list animated:YES];
+        return;
     }
     if (index.section != 2) return;
     if (index.row == 0) self.resetPlugin = !self.resetPlugin;
