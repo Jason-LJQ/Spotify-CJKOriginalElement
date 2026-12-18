@@ -98,7 +98,8 @@ Spotify metadata and playback resets are optional maintenance actions and run on
 - Original-name lookup depends on server metadata and connectivity. Extra lookups can delay pages or search results. Unresolved names delivered after a failed lookup can remain in Spotify’s metadata cache until it refreshes. Strict mode does not repair already cached names; use the metadata reset option to fetch them again.
 - Releases without a usable canonical link or unambiguous album match remain unchanged. Standalone album-page titles follow only server-provided album associations. Some native album-navigation actions retain the client’s original album ID.
 - Credits contributors are renamed only after the plugin has learned that artist's name from other metadata, and only when the contributor has an artist link. Credits Spotify cached earlier refresh after a metadata reset.
-- Pure-katakana Japanese artist names may remain romanized, and some other locale-dependent text may retain the client name.
+- Pure-katakana Japanese artist names may remain romanized unless Apple Music lookup finds a matching artist, and some other locale-dependent text may retain the client name.
+- Album names found on Apple Music appear in track lists, search results and the player. A standalone album-page title usually keeps Spotify’s name, because the page’s album entry can arrive before its tracks are matched and is then cached by Spotify.
 - Region-restricted original artist pages remain restricted; the plugin keeps the client's artist links.
 - Spotify updates can change the internal classes and protocol fields used by the plugin.
 
