@@ -102,24 +102,23 @@ static NSString *JPTAppleLanguage(NSString *locale) {
     return primary;
 }
 
-// The language at least half of the artist's top songs are in (ja, zh or ko), else nil.
-static NSString *JPTAppleTopLanguage(JPTAppleArtist *artist) {
+// Whether at least half of the artist's top songs are in one of `languages` (ja, zh, ko; zh includes yue).
+static BOOL JPTAppleSingsIn(JPTAppleArtist *artist, NSArray<NSString *> *languages) {
     NSArray *top = artist.topLocales;
-    if (!top.count) return nil;
-    for (NSString *language in @[@"ja", @"zh", @"ko"]) {
-        NSUInteger count = 0;
-        for (NSString *locale in top) if ([JPTAppleLanguage(locale) isEqualToString:language]) count++;
-        if (2 * count >= top.count) return language;
-    }
+    if (!top.count) return NO;
+    NSUInteger count = 0;
+    for (NSString *locale in top) if ([languages containsObject:JPTAppleLanguage(locale) ?: @""]) count++;
+    return 2 * count >= top.count;
+}
+// The single language at least half of the artist's top songs are in (ja, zh or ko), else nil. Orders names only.
+static NSString *JPTAppleTopLanguage(JPTAppleArtist *artist) {
+    for (NSString *language in @[@"ja", @"zh", @"ko"]) if (JPTAppleSingsIn(artist, @[language])) return language;
     return nil;
 }
-// Artist language used by the title checks: the first artist of the song with a main language.
-static NSString *JPTAppleSongArtistLanguage(JPTAppleSong *song, NSDictionary<NSString *, JPTAppleArtist *> *artists) {
-    for (NSString *identifier in song.artistIDs) {
-        NSString *language = JPTAppleTopLanguage(artists[identifier]);
-        if (language) return language;
-    }
-    return nil;
+// Whether any artist of the song mainly sings in `language` (title checks for katakana and Hangul names).
+static BOOL JPTAppleSongArtistSings(JPTAppleSong *song, NSDictionary<NSString *, JPTAppleArtist *> *artists, NSString *language) {
+    for (NSString *identifier in song.artistIDs) if (JPTAppleSingsIn(artists[identifier], @[language])) return YES;
+    return NO;
 }
 // Artist language used by the artist-name rule: hiragana in the Japanese name also makes a Japanese artist.
 static NSString *JPTAppleMainLanguage(JPTAppleArtist *artist) {
@@ -160,12 +159,13 @@ static NSString *JPTAppleTitleBody(NSString *name) {
     return body.length ? body : name;
 }
 
-// A name written only in katakana (Hangul) needs Japanese (Korean) evidence from the song or its artist.
-static BOOL JPTApplePhoneticOK(NSString *name, NSString *songLanguage, NSString *artistLanguage, JPTLanguagePrefs *prefs) {
+// A name written only in katakana (Hangul) needs Japanese (Korean) evidence from the song or any of its artists.
+static BOOL JPTApplePhoneticOK(NSString *name, JPTAppleSong *song, NSDictionary<NSString *, JPTAppleArtist *> *artists, JPTLanguagePrefs *prefs) {
     if (JPTHasHan(name) || JPTHasHiragana(name)) return YES;
     if (prefs.transcriptions) return JPTHasCJK(name);
-    if (JPTHasKatakana(name)) return [songLanguage isEqualToString:@"ja"] || [artistLanguage isEqualToString:@"ja"];
-    if (JPTHasHangul(name)) return [songLanguage isEqualToString:@"ko"] || [artistLanguage isEqualToString:@"ko"];
+    NSString *songLanguage = JPTAppleLanguage(song.locale);
+    if (JPTHasKatakana(name)) return [songLanguage isEqualToString:@"ja"] || JPTAppleSongArtistSings(song, artists, @"ja");
+    if (JPTHasHangul(name)) return [songLanguage isEqualToString:@"ko"] || JPTAppleSongArtistSings(song, artists, @"ko");
     return NO;
 }
 
@@ -182,7 +182,7 @@ static NSArray<JPTAppleSong *> *JPTAppleTitleCandidates(NSArray<JPTAppleSong *> 
         NSString *name = song.name;
         if (!JPTAppleDurationMatches(song, info) || !JPTHasCJK(name) || !JPTHasCJK(JPTAppleTitleBody(name))) continue;
         if (base.length && [name.lowercaseString hasPrefix:base]) continue;
-        if (JPTApplePhoneticOK(name, JPTAppleLanguage(song.locale), JPTAppleSongArtistLanguage(song, artists), prefs)) [out addObject:song];
+        if (JPTApplePhoneticOK(name, song, artists, prefs)) [out addObject:song];
     }
     return out;
 }
@@ -232,9 +232,12 @@ static NSArray *JPTAppleChooseTitle(JPTTrackInfo *info, NSArray<NSString *> *sto
     BOOL foreign = JPTTrackLanguageOf(info.performanceLanguages) == JPTTrackLanguageForeign;
     for (NSString *store in stores) {
         NSArray *candidates = JPTAppleTitleCandidates(songsByStore[store], info, artists, prefs);
+        // Foreign-labelled tracks take Han names only; the artist check applies to the song picked
+        if (foreign) candidates = [candidates filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(JPTAppleSong *song, NSDictionary *bindings) {
+            return JPTHasHan(song.name); }]];
         if (!candidates.count) continue;
         JPTAppleSong *song = JPTApplePick(candidates, upc);
-        if (foreign && (!JPTHasHan(song.name) || !JPTAppleCJKArtist(candidates.firstObject, artists))) continue;
+        if (foreign && !JPTAppleCJKArtist(song, artists)) continue;
         return @[song, store];
     }
     return nil;
@@ -246,11 +249,12 @@ static BOOL JPTAppleArtistNameValid(JPTAppleArtist *artist, NSString *code, JPTL
     NSString *name = artist.names[code];
     if (!JPTHasCJK(name) || [JPTFoldName(name) isEqualToString:JPTFoldName(artist.english)]) return NO;
     if (prefs.transcriptions) return YES;
-    NSString *main = JPTAppleMainLanguage(artist);
-    if (!main) return NO;
+    // A CJK artist: hiragana in the Japanese name, or ja, zh, yue and ko together at least half of the top songs
+    BOOL hiragana = JPTHasHiragana(artist.names[@"ja"]);
+    if (!hiragana && !JPTAppleSingsIn(artist, @[@"ja", @"zh", @"ko"])) return NO;
     if (!JPTHasHan(name) && !JPTHasHiragana(name)) {
-        if (JPTHasKatakana(name) && ![main isEqualToString:@"ja"]) return NO;
-        if (JPTHasHangul(name) && ![main isEqualToString:@"ko"]) return NO;
+        if (JPTHasKatakana(name) && !hiragana && !JPTAppleSingsIn(artist, @[@"ja"])) return NO;
+        if (JPTHasHangul(name) && !JPTAppleSingsIn(artist, @[@"ko"])) return NO;
     }
     return YES;
 }

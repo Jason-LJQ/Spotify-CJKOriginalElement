@@ -94,10 +94,12 @@ static void Reset(JPTTestHandler handler) {
     @synchronized (JPTStorageLock()) { gArtistNames = [NSMutableDictionary dictionary]; }
     @synchronized (gRequests) { [gRequests removeAllObjects]; [gHeld removeAllObjects]; gActive = 0; gPeak = 0; gHandler = handler; }
 }
+static NSError *gStepError;
 static double Run(NSDictionary *tracks, double wait) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSDate *start = NSDate.date;
-    JPTAppleStep([NSSet setWithArray:tracks.allKeys], tracks, ^{ dispatch_semaphore_signal(done); });
+    gStepError = nil;
+    JPTAppleStep([NSSet setWithArray:tracks.allKeys], tracks, ^(NSError *error) { gStepError = error; dispatch_semaphore_signal(done); });
     long timedOut = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)));
     return timedOut ? -1 : -start.timeIntervalSinceNow;
 }
@@ -118,7 +120,7 @@ int main(void) { @autoreleasepool {
     NSDictionary *one = Tracks(1);
     double elapsed = Run(one, 5);
     NSURLRequest *first = gRequests.firstObject;
-    Check(elapsed >= 0, @"step completes");
+    Check(elapsed >= 0 && !gStepError, @"step completes without an error");
     Check([[JPTAppleTitle(@"spotify:track:t0000") firstObject] isEqualToString:@"ファンサ0000"], @"title adopted from the Japan storefront");
     Check([JPTArtistNamesSnapshot()[@"spotify:artist:hakoniwalily"] isEqualToString:@"ハコニワリリィ"], @"artist name adopted by English-name pairing");
     Check([first.URL.path isEqualToString:@"/v1/catalog/jp/songs"] && [Query(first, @"l") isEqualToString:@"ja"] && [Query(first, @"include") isEqualToString:@"albums"],
@@ -138,17 +140,17 @@ int main(void) { @autoreleasepool {
     Reset(^NSArray *(NSURLRequest *r) { return Catalogue(r); });
     prefs.apple = NO; JPTSetPrefs(prefs);
     elapsed = Run(one, 2);
-    Check(elapsed >= 0 && elapsed < 0.1 && gRequests.count == 0 && !JPTAppleTitle(@"spotify:track:t0000"), @"Apple off sends nothing");
+    Check(elapsed >= 0 && elapsed < 0.1 && gRequests.count == 0 && !JPTAppleTitle(@"spotify:track:t0000") && !gStepError, @"Apple off sends nothing and reports no error");
     prefs.apple = YES; JPTSetPrefs(prefs);
 
-    // 3. Concurrency limit of 20 (26 song batches)
+    // 3. Concurrency limit of 40 (50 song batches)
     Reset(^NSArray *(NSURLRequest *r) { return nil; });
-    NSDictionary *many = Tracks(26 * 25);
+    NSDictionary *many = Tracks(50 * 25);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    JPTAppleStep([NSSet setWithArray:many.allKeys], many, ^{ dispatch_semaphore_signal(done); });
+    JPTAppleStep([NSSet setWithArray:many.allKeys], many, ^(NSError *error) { dispatch_semaphore_signal(done); });
     [NSThread sleepForTimeInterval:0.5];
     NSUInteger heldCount; @synchronized (gRequests) { heldCount = gHeld.count; }
-    Check(heldCount == 20 && gPeak == 20, @"at most 20 requests in flight");
+    Check(heldCount == 40 && gPeak == 40, @"at most 40 requests in flight");
     gHandler = ^NSArray *(NSURLRequest *r) { return Catalogue(r); };
     ReleaseHeld(gHandler);
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
@@ -159,26 +161,34 @@ int main(void) { @autoreleasepool {
         songRequests++;
         if ([Query(r, @"filter[isrc]") componentsSeparatedByString:@","].count > 25) songRequests = 1000;
     }
-    Check(songRequests == 26 && gPeak <= 20, @"25 ISRCs per request; all batches sent after release");
+    Check(songRequests == 50 && gPeak <= 40, @"25 ISRCs per request; all batches sent after release");
 
     // 4. 429 stops the rest of this response
     Reset(^NSArray *(NSURLRequest *r) { return nil; });
     done = dispatch_semaphore_create(0);
-    JPTAppleStep([NSSet setWithArray:many.allKeys], many, ^{ dispatch_semaphore_signal(done); });
+    __block NSError *stopError = nil;
+    JPTAppleStep([NSSet setWithArray:many.allKeys], many, ^(NSError *error) { stopError = error; dispatch_semaphore_signal(done); });
     [NSThread sleepForTimeInterval:0.3];
     gHandler = ^NSArray *(NSURLRequest *r) { return @[@429, [NSData data]]; };
     ReleaseHeld(gHandler);
     long late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
     [NSThread sleepForTimeInterval:0.3];
-    Check(!late && gRequests.count == 20 && !JPTAppleTitle(@"spotify:track:t0000"), @"429: queued requests are not sent; delivered without Apple names");
+    Check(!late && gRequests.count == 40 && !JPTAppleTitle(@"spotify:track:t0000"), @"429: queued requests are not sent; delivered without Apple names");
+    Check(stopError != nil, @"429 is reported as a failure (strict mode blocks)");
     Reset(^NSArray *(NSURLRequest *r) { return @[@403, [NSData data]]; });
     Run(many, 3); [NSThread sleepForTimeInterval:0.3];
-    Check(gRequests.count <= 20, @"403 also stops");
+    Check(gRequests.count <= 40 && gStepError, @"403 also stops and is reported");
 
     // 5. Waiting limit
     Reset(^NSArray *(NSURLRequest *r) { return nil; });
     elapsed = Run(one, 3);
     Check(elapsed >= 0.9 && elapsed < 1.5 && !JPTAppleTitle(@"spotify:track:t0000"), @"limit reached: delivered without Apple names");
+    Check(gStepError != nil, @"limit reached is reported as a failure (strict mode blocks)");
+    NSUserDefaults *strictDefaults = [[NSUserDefaults alloc] initWithSuiteName:@"jpt.apple.network.strict"];
+    JPTSetStrictMode(strictDefaults, NO); BOOL defaultBlocks = JPTBlockDelivery(gStepError, nil);
+    JPTSetStrictMode(strictDefaults, YES); BOOL strictBlocks = JPTBlockDelivery(gStepError, nil);
+    JPTSetStrictMode(strictDefaults, NO); [strictDefaults removePersistentDomainForName:@"jpt.apple.network.strict"];
+    Check(!defaultBlocks && strictBlocks, @"the Apple failure blocks delivery only in strict mode");
     ReleaseHeld(^NSArray *(NSURLRequest *r) { return Catalogue(r); });
     [NSThread sleepForTimeInterval:0.3];
     Check(JPTAppleCachedSongs(@"ja", @"JPX000000000").count == 1 && !JPTAppleTitle(@"spotify:track:t0000"),
@@ -187,7 +197,7 @@ int main(void) { @autoreleasepool {
     NSUInteger sent = gRequests.count;
     elapsed = Run(one, 3);
     for (NSUInteger i = sent; i < gRequests.count; i++) if ([[gRequests[i] URL].path hasSuffix:@"/songs"]) elapsed = -2;
-    Check(elapsed >= 0 && [[JPTAppleTitle(@"spotify:track:t0000") firstObject] isEqualToString:@"ファンサ0000"], @"the next response uses the cached songs");
+    Check(elapsed >= 0 && [[JPTAppleTitle(@"spotify:track:t0000") firstObject] isEqualToString:@"ファンサ0000"] && !gStepError, @"the next response uses the cached songs");
 
     // 6. 401 renews the token once from the web player's script
     NSString *renewed = JWT(@"renewed");
@@ -210,12 +220,61 @@ int main(void) { @autoreleasepool {
     NSUInteger downloads = 0;
     for (NSURLRequest *r in gRequests) downloads += [r.URL.host isEqualToString:@"music.apple.com"];
     Check(elapsed >= 0 && !JPTAppleTitle(@"spotify:track:t0000") && downloads <= 2, @"a rejected token is renewed at most once more per process");
+    Check(gStepError != nil, @"a token that stays rejected is reported as a failure");
 
     // 7. Malformed responses pass through
     gAppleToken = JWT(@"third"); gAppleTokenDownloads = 9;
     Reset(^NSArray *(NSURLRequest *r) { return @[@200, [@"<html>maintenance</html>" dataUsingEncoding:NSUTF8StringEncoding]]; });
     elapsed = Run(one, 3);
     Check(elapsed >= 0 && !JPTAppleTitle(@"spotify:track:t0000") && !JPTArtistNamesSnapshot()[@"spotify:artist:hakoniwalily"], @"malformed JSON: nothing adopted");
+    Check(gStepError != nil, @"malformed JSON is reported as a failure");
+
+    // 7b. No match is a completed answer, not a failure
+    gAppleToken = JWT(@"fourth");
+    Reset(^NSArray *(NSURLRequest *r) { return [r.URL.path hasSuffix:@"/songs"] ? @[@200, JSON(@{@"data": @[]})] : @[@404, [NSData data]]; });
+    elapsed = Run(one, 3);
+    Check(elapsed >= 0 && !JPTAppleTitle(@"spotify:track:t0000") && !gStepError, @"Apple without the song: nothing adopted, no failure");
+
+    // 9. Concurrent 401s on one token renew it once and every batch is retried with the new token
+    NSString *stale = JWT(@"stale"), *fresh = JWT(@"fresh");
+    gAppleToken = stale; gAppleTokenStoredAtLaunch = YES; gAppleTokenDownloads = 0;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:kJPTAppleTokenKey];
+    Reset(^NSArray *(NSURLRequest *r) {
+        if ([r.URL.host isEqualToString:@"music.apple.com"]) {
+            if ([r.URL.path isEqualToString:@"/404"]) return @[@404, [@"<script src=\"/assets/index~fresh.js\"></script>" dataUsingEncoding:NSUTF8StringEncoding]];
+            return @[@200, [[NSString stringWithFormat:@"var a=\"%@\";", fresh] dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        if ([[r valueForHTTPHeaderField:@"Authorization"] hasSuffix:stale]) return nil;   // held, answered 401 together
+        return Catalogue(r);
+    });
+    NSDictionary *hundred = Tracks(100);
+    done = dispatch_semaphore_create(0);
+    __block NSError *renewError = nil;
+    JPTAppleStep([NSSet setWithArray:hundred.allKeys], hundred, ^(NSError *error) { renewError = error; dispatch_semaphore_signal(done); });
+    for (int i = 0; i < 50; i++) { NSUInteger n; @synchronized (gRequests) { n = gHeld.count; } if (n == 4) break; [NSThread sleepForTimeInterval:0.02]; }
+    @synchronized (gRequests) { heldCount = gHeld.count; }
+    ReleaseHeld(^NSArray *(NSURLRequest *r) { return @[@401, [NSData data]]; });
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    NSUInteger adopted = 0, scripts = 0;
+    for (NSUInteger i = 0; i < 100; i++) adopted += JPTAppleTitle([NSString stringWithFormat:@"spotify:track:t%04lu", (unsigned long)i]) != nil;
+    for (NSURLRequest *r in gRequests) scripts += [r.URL.path hasPrefix:@"/assets/"];
+    Check(heldCount == 4 && scripts == 1 && adopted == 100 && [gAppleToken isEqualToString:fresh] && !renewError,
+          @"four concurrent 401s: one download, all 100 titles adopted with the new token");
+
+    // 10. A token download does not hold up readers of the Apple result cache, and an unavailable token is a failure
+    gAppleToken = nil; gAppleTokenStoredAtLaunch = NO; gAppleTokenDownloads = 0;
+    Reset(^NSArray *(NSURLRequest *r) { return [r.URL.host isEqualToString:@"music.apple.com"] ? nil : Catalogue(r); });
+    done = dispatch_semaphore_create(0);
+    __block NSError *tokenError = nil;
+    JPTAppleStep([NSSet setWithArray:one.allKeys], one, ^(NSError *error) { tokenError = error; dispatch_semaphore_signal(done); });
+    for (int i = 0; i < 50; i++) { NSUInteger n; @synchronized (gRequests) { n = gHeld.count; } if (n == 1) break; [NSThread sleepForTimeInterval:0.02]; }
+    NSDate *readStart = NSDate.date;
+    JPTAppleCachedSongs(@"ja", @"JPX000000000");
+    double readTime = -readStart.timeIntervalSinceNow;
+    Check(readTime < 0.1, @"reading the Apple result cache does not wait for a token download");
+    ReleaseHeld(^NSArray *(NSURLRequest *r) { return @[@404, [@"<html></html>" dataUsingEncoding:NSUTF8StringEncoding]]; });
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    Check(tokenError != nil, @"no token available is reported as a failure (strict mode blocks)");
 
     // 8. Tracks that do not enter send nothing
     Reset(^NSArray *(NSURLRequest *r) { return Catalogue(r); });
@@ -227,7 +286,7 @@ int main(void) { @autoreleasepool {
     korean.artists = [@[@[@"IU", @"spotify:artist:iu"]] mutableCopy];
     skip[@"spotify:track:named"] = named; skip[@"spotify:track:noisrc"] = noIsrc; skip[@"spotify:track:korean"] = korean;
     elapsed = Run(skip, 2);
-    Check(elapsed >= 0 && gRequests.count == 0, @"CJK titles and artists, missing ISRC, and Korean songs without ko send nothing");
+    Check(elapsed >= 0 && gRequests.count == 0 && !gStepError, @"CJK titles and artists, missing ISRC, and Korean songs without ko send nothing");
 
     printf("%lu checks, %lu failures\n", (unsigned long)checks, (unsigned long)failures);
     return failures ? 1 : 0;

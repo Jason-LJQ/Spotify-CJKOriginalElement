@@ -197,6 +197,40 @@ int main(void) { @autoreleasepool {
           @"foreign: artist with only English top songs is rejected");
     Check(!JPTAppleChooseTitle(foreign, @[@"zh-Hans"], @{@"zh-Hans": @[S(@"テイハ", @"ja", 200000, @[@"g"], nil)]}, gameArtists, nil, def),
           @"foreign: names without Han are rejected");
+    // Several candidates: those without Han are dropped before the pick; the artist check uses the song picked
+    NSDictionary *twoArtists = @{@"g": gameArtists[@"g"], @"w": gameArtists[@"w"]};
+    JPTAppleSong *byWestern = S(@"铁花飞", @"en", 200000, @[@"w"], nil), *byComposer = S(@"铁花飞", @"zh-CN", 200000, @[@"g"], @[@{@"name": @"x", @"upc": @"777", @"trackCount": @1}]);
+    Check(JPTAppleChooseTitle(foreign, @[@"zh-Hans"], @{@"zh-Hans": @[byWestern, byComposer]}, twoArtists, @"777", def)[0] == byComposer,
+          @"foreign: the artist check applies to the candidate picked (same UPC), not the first candidate");
+    JPTAppleSong *kana = S(@"テイハ", @"ja", 200000, @[@"g"], @[@{@"name": @"x", @"upc": @"777", @"trackCount": @1}]);
+    JPTAppleSong *han = S(@"铁花飞", @"zh-CN", 200000, @[@"g"], nil);
+    Check(JPTAppleChooseTitle(foreign, @[@"zh-Hans", @"zh-TW"], @{@"zh-Hans": @[kana, han]}, twoArtists, @"777", def)[0] == han,
+          @"foreign: a picked name without Han no longer skips the other Han candidates of the storefront");
+    Check(!JPTAppleChooseTitle(foreign, @[@"zh-Hans"], @{@"zh-Hans": @[S(@"铁花飞", @"zh-CN", 200000, @[@"w"], @[@{@"name": @"x", @"upc": @"777", @"trackCount": @1}]),
+          S(@"铁花飞", @"zh-CN", 200000, @[@"g"], nil)]}, twoArtists, @"777", def),
+          @"foreign: the picked candidate by an artist without CJK songs is rejected");
+
+    // Katakana and Hangul evidence: any artist of the song, judged separately
+    NSDictionary *mixed = @{@"c": A(@"Chen", @{}, @[@"zh-CN", @"zh-CN", @"zh-CN", @"ja", @"en"]), @"j": A(@"Sato", @{}, @[@"ja", @"ja"]),
+                            @"k": A(@"Kim", @{}, @[@"ko", @"ko"])};
+    JPTTrackInfo *inst = T(@"Inst", @[@"zxx"], 200000);
+    Check(JPTAppleTitleCandidates(@[S(@"インスト", @"zxx", 200000, @[@"c", @"j"], nil)], inst, mixed, def).count == 1,
+          @"katakana: a second artist who mainly sings Japanese is enough");
+    Check(!JPTAppleTitleCandidates(@[S(@"インスト", @"zxx", 200000, @[@"c", @"k"], nil)], inst, mixed, def).count,
+          @"katakana: a Korean artist is no Japanese evidence");
+    Check(JPTAppleTitleCandidates(@[S(@"인스트", @"zxx", 200000, @[@"c", @"k"], nil)], inst, mixed, def).count == 1
+          && !JPTAppleTitleCandidates(@[S(@"인스트", @"zxx", 200000, @[@"c", @"j"], nil)], inst, mixed, def).count,
+          @"Hangul: needs an artist who mainly sings Korean");
+
+    // CJK artist by ja, zh, yue and ko together; the name order still follows a single main language
+    NSDictionary *split = @{@"m": A(@"Mei", @{@"ja": @"メイ", @"zh-Hans": @"梅"}, @[@"zh-CN", @"zh-CN", @"zh-CN", @"zh-CN", @"ja", @"ja", @"ja", @"ja", @"en", @"en"])};
+    Check([JPTAppleChooseArtistName(@[@"m"], split, def)[0] isEqualToString:@"梅"],
+          @"artist: 4 Chinese, 4 Japanese, 2 English top songs is a CJK artist; no single main language, so list order");
+    Check(!JPTAppleChooseArtistName(@[@"m"], @{@"m": A(@"Mei", @{@"ja": @"メイ", @"zh-Hans": @"梅"}, @[@"zh-CN", @"ja", @"en", @"en", @"en"])}, def),
+          @"artist: under half CJK top songs is not a CJK artist");
+    Check(![JPTAppleChooseArtistName(@[@"m"], split, def)[1] containsObject:@"メイ"],
+          @"artist: a katakana name still needs a Japanese artist (half of the songs in ja)");
+
     Check([JPTAppleChooseTitle(T(@"X", @[@"und"], 200000), @[@"zh-Hans", @"ja"],
           @{@"zh-Hans": @[S(@"X Remix", @"en", 200000, nil, nil)], @"ja": @[S(@"恋", @"ja", 200000, nil, nil)]}, @{}, nil, def)[1] isEqualToString:@"ja"],
           @"stores: the first storefront with a qualified candidate wins");

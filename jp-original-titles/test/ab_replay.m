@@ -295,7 +295,6 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     gOffline = [env[@"AB_OFFLINE"] isEqualToString:@"1"];
     if (env[@"AB_SPOTIFY_TOKEN_FILE"]) gSpotifyToken = [[NSString stringWithContentsOfFile:env[@"AB_SPOTIFY_TOKEN_FILE"] encoding:NSUTF8StringEncoding error:nil] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     gSpotify = LoadCache(@"spotify.plist"); gApple = LoadCache(@"apple.plist");
-    gJPTAnonymousToken = @"replay-anonymous"; gJPTAnonymousExpiry = NSDate.date.timeIntervalSince1970 + 86400;
 #ifdef JPT_CANDIDATE
     NSString *appleToken = env[@"AB_APPLE_TOKEN_FILE"] ? [[NSString stringWithContentsOfFile:env[@"AB_APPLE_TOKEN_FILE"] encoding:NSUTF8StringEncoding error:nil]
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
@@ -303,6 +302,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     gAppleTokenLoaded = YES; gAppleTokenStoredAtLaunch = YES; gAppleTokenDownloads = 99;
     gAppleToken = appleToken.length ? appleToken : @"eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.cmVwbGF5LXRva2VuLXJlcGxheS10b2tlbg";
 #endif
+    JPTLoadStrictMode(NSUserDefaults.standardUserDefaults);
     JPTInitializeNetwork();
     SPTCoreURLSessionDataDelegate *delegate = [SPTCoreURLSessionDataDelegate new];
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];

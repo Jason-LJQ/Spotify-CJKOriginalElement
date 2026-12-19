@@ -1394,11 +1394,6 @@ static NSError *JPTLookupFailureError(JPTLookupFailure type, NSString *message) 
 @interface JPTResolution : NSObject
 @property (nonatomic, strong) NSError *failure;
 @property (nonatomic) BOOL stopped;
-@property (nonatomic) BOOL anonymous;
-@property (nonatomic, strong) dispatch_group_t anonymousQueries;
-@property (nonatomic, strong) NSMutableDictionary *anonymousResults;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSString *> *> *artistOrders;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *artistContexts;
 @end
 @implementation JPTResolution
 @end
@@ -1407,8 +1402,6 @@ static JPTResolution *JPTResolutionFor(NSURLRequest *request) { return objc_getA
 static NSURLRequest *JPTBeginResolution(NSURLRequest *request) {
     NSURLRequest *copy = [request mutableCopy];
     JPTResolution *state = [JPTResolution new];
-    state.anonymousQueries = dispatch_group_create(); state.anonymousResults = [NSMutableDictionary dictionary];
-    state.artistOrders = [NSMutableDictionary dictionary]; state.artistContexts = [NSMutableDictionary dictionary];
     objc_setAssociatedObject(copy, &kJPTResolutionKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return copy;
 }
@@ -1437,14 +1430,13 @@ static BOOL JPTBlockDelivery(NSError *error, NSSet *uris) {
 
 
 
-// Check cancellation when work reaches its account or anonymous request limit.
-static void JPTLookupRequestMode(NSURLRequest *request, NSURLRequest *owner, BOOL anonymous, void (^done)(NSData *, NSURLResponse *, NSError *)) {
-    static NSOperationQueue *queue, *anonymousQueue;
-    static NSURLSession *session, *anonymousSession;
+// Check cancellation when work reaches its request limit.
+static void JPTLookupRequest(NSURLRequest *request, NSURLRequest *owner, void (^done)(NSData *, NSURLResponse *, NSError *)) {
+    static NSOperationQueue *queue;
+    static NSURLSession *session;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         queue = [NSOperationQueue new]; queue.maxConcurrentOperationCount = 3;
-        anonymousQueue = [NSOperationQueue new]; anonymousQueue.maxConcurrentOperationCount = 3;
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
 #ifdef JPT_LOOKUP_TEST_PROTOCOL
         config.protocolClasses = @[NSClassFromString(@"JPTTestTransportProtocol")];
@@ -1456,25 +1448,17 @@ static void JPTLookupRequestMode(NSURLRequest *request, NSURLRequest *owner, BOO
         config.timeoutIntervalForRequest = 8; config.timeoutIntervalForResource = 20;
 #endif
         session = [NSURLSession sessionWithConfiguration:config];
-        NSURLSessionConfiguration *isolated = [config copy];
-        isolated.HTTPCookieStorage = nil; isolated.URLCredentialStorage = nil;
-        isolated.URLCache = nil; isolated.HTTPShouldSetCookies = NO;
-        anonymousSession = [NSURLSession sessionWithConfiguration:isolated];
     });
-    [(anonymous ? anonymousQueue : queue) addOperationWithBlock:^{
+    [queue addOperationWithBlock:^{
         NSError *stopped = JPTStopped(owner);
         if (stopped) { done(nil, nil, stopped); return; }
         dispatch_semaphore_t finished = dispatch_semaphore_create(0);
         void (^completion)(NSData *, NSURLResponse *, NSError *)=^(NSData *data, NSURLResponse *response, NSError *error) {
             done(data, response, error); dispatch_semaphore_signal(finished);
         };
-        [[(anonymous ? anonymousSession : session) dataTaskWithRequest:request completionHandler:completion] resume];
+        [[session dataTaskWithRequest:request completionHandler:completion] resume];
         dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
     }];
-}
-
-static void JPTLookupRequest(NSURLRequest *request, NSURLRequest *owner, void (^done)(NSData *, NSURLResponse *, NSError *)) {
-    JPTLookupRequestMode(request, owner, JPTResolutionFor(owner).anonymous, done);
 }
 
 // Completed absences are distinct from failed or missing entries.
@@ -1519,8 +1503,6 @@ static NSError *JPTValidateLookup(NSData *body, NSSet *uris, NSMutableDictionary
     return JPTInspectLookup(body, uris, values, artist, [NSMutableSet set], &whole, &terminal);
 }
 
-static void JPTStartAnonymousQuery(NSURLRequest *, NSData *, NSSet *, NSString *, BOOL);
-
 // One wire attempt. Entry retries and split retries use this same transport and validator.
 static void JPTQueryAttempt(NSURLRequest *template, NSData *body, NSSet *batch, NSString *language, BOOL artist,
                             void (^done)(NSDictionary *, NSSet *, NSError *, BOOL, BOOL)) {
@@ -1546,7 +1528,7 @@ static void JPTQueryAttempt(NSURLRequest *template, NSData *body, NSSet *batch, 
         else {
             // Collectors can reject a malformed entry; inspection still retains other valid entities.
             NSDictionary *collected = artist ? (NSDictionary *)JPTCollectArtistNames(data)
-                : JPTCollectMetadataMode(data, !JPTResolutionFor(template).anonymous);
+                : JPTCollectMetadata(data);
             if (collected) [values addEntriesFromDictionary:collected];
             failure = JPTInspectLookup(data, batch, values, artist, retry, &whole, &terminal);
         }
@@ -1554,7 +1536,7 @@ static void JPTQueryAttempt(NSURLRequest *template, NSData *body, NSSet *batch, 
         if (terminal) { JPTLog(@"lookup no retry: %@ HTTP %ld; URIs %@", JPTFailureName(failure), (long)code, batch.allObjects); JPTRecordFailure(template, failure, YES); }
         // Embedded artist names follow the artist language rules of each track (plan section 3)
         if (!artist) for (id value in values.allValues) JPTSanitizeArtists(value, language);
-        if (!artist && values.count && !JPTResolutionFor(template).anonymous) JPTCacheOriginals(values);
+        if (!artist && values.count) JPTCacheOriginals(values);
         JPTLog(@"lookup %@: %lu requested, %lu returned, status %ld, complete %d", language, (unsigned long)batch.count,
                (unsigned long)values.count, (long)code, failure == nil);
         done(values, retry, failure, whole, terminal);
@@ -1620,9 +1602,6 @@ static void JPTResolveAttempt(NSURLRequest *template, NSData *body, NSSet *batch
 static void JPTFetchQueryBatch(NSURLRequest *template, NSData *body, NSSet *batch, NSString *language, BOOL artist,
                                void (^done)(NSDictionary *, NSError *)) {
     if (!JPTResolutionFor(template)) template = JPTBeginResolution(template);
-#ifndef JPT_TEST_PRIMARY_ONLY
-    if (!JPTResolutionFor(template).anonymous) JPTStartAnonymousQuery(template, body, batch, language, artist);
-#endif
     JPTResolveAttempt(template, body, batch, language, artist, ^(NSDictionary *values, NSError *error, BOOL whole) {
         void (^complete)(NSDictionary *, NSError *) = ^(NSDictionary *got, NSError *failure) {
             NSMutableDictionary *merged = [values mutableCopy]; [merged addEntriesFromDictionary:got];
@@ -1801,72 +1780,6 @@ static NSSet<NSString *> *JPTSiblingSourceAlbums(NSDictionary *snapshot, NSSet<N
     return eligible;
 }
 
-#pragma mark - Paired anonymous credentials
-
-static NSMutableURLRequest *JPTAnonymousRequest(NSURL *url, NSString *token, NSData *body) {
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    request.HTTPShouldHandleCookies = NO;
-    request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    if (body) {
-        request.HTTPMethod = @"POST"; request.HTTPBody = body;
-        [request setValue:@"application/x-protobuf" forHTTPHeaderField:@"Content-Type"];
-        [request setValue:@"application/x-protobuf" forHTTPHeaderField:@"Accept"];
-        [request setValue:@"zh-Hans" forHTTPHeaderField:@"Accept-Language"];
-    }
-    if (token.length) [request setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
-    return request;
-}
-static NSDictionary *JPTAnonymousSession(NSData *html, NSDate *now) {
-    NSString *text = [[NSString alloc] initWithData:html encoding:NSUTF8StringEncoding];
-    NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"<script[^>]*id=[\"']__NEXT_DATA__[\"'][^>]*>([\\s\\S]*?)</script>" options:0 error:nil];
-    NSTextCheckingResult *hit = text ? [pattern firstMatchInString:text options:0 range:NSMakeRange(0, text.length)] : nil;
-    if (!hit) return nil;
-    NSData *json = [[text substringWithRange:[hit rangeAtIndex:1]] dataUsingEncoding:NSUTF8StringEncoding];
-    id root = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
-    if (![root isKindOfClass:NSDictionary.class]) return nil;
-    id props = root[@"props"], page = [props isKindOfClass:NSDictionary.class] ? props[@"pageProps"] : nil;
-    id state = [page isKindOfClass:NSDictionary.class] ? page[@"state"] : nil;
-    id settings = [state isKindOfClass:NSDictionary.class] ? state[@"settings"] : nil;
-    id session = [settings isKindOfClass:NSDictionary.class] ? settings[@"session"] : nil;
-    if (![session isKindOfClass:NSDictionary.class] || ![session[@"isAnonymous"] isKindOfClass:NSNumber.class]
-        || ![session[@"isAnonymous"] boolValue] || ![session[@"accessToken"] isKindOfClass:NSString.class]
-        || ![session[@"accessTokenExpirationTimestampMs"] isKindOfClass:NSNumber.class]) return nil;
-    NSString *token = session[@"accessToken"];
-    NSTimeInterval expiry = [session[@"accessTokenExpirationTimestampMs"] doubleValue] / 1000;
-    if (!token.length || expiry <= now.timeIntervalSince1970) return nil;
-    return @{@"token":token, @"expiry":@(expiry)};
-}
-static NSString *gJPTAnonymousToken;
-static NSTimeInterval gJPTAnonymousExpiry;
-static NSMutableArray *gJPTAnonymousWaiters;
-static void JPTGetAnonymousToken(NSURLRequest *owner, NSString *uri, void (^done)(NSString *)) {
-    @synchronized (JPTResolution.class) {
-        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-        if (gJPTAnonymousToken.length && now < gJPTAnonymousExpiry) { done(gJPTAnonymousToken); return; }
-        if (gJPTAnonymousWaiters) { [gJPTAnonymousWaiters addObject:[done copy]]; return; }
-        gJPTAnonymousWaiters = [NSMutableArray arrayWithObject:[done copy]];
-    }
-    NSArray *parts = [uri componentsSeparatedByString:@":"];
-    NSURL *url = parts.count == 3 && [parts[2] length] == 22
-        ? [NSURL URLWithString:[NSString stringWithFormat:@"https://open.spotify.com/embed/%@/%@", parts[1], parts[2]]] : nil;
-    void (^complete)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSDictionary *session = !error && [(NSHTTPURLResponse *)response statusCode] == 200 ? JPTAnonymousSession(data, NSDate.date) : nil;
-        NSArray *waiters;
-        @synchronized (JPTResolution.class) {
-            gJPTAnonymousToken = session[@"token"]; gJPTAnonymousExpiry = [session[@"expiry"] doubleValue];
-            waiters = [gJPTAnonymousWaiters copy]; gJPTAnonymousWaiters = nil;
-        }
-        JPTLog(@"anonymous bootstrap HTTP %ld accepted %d", (long)[(NSHTTPURLResponse *)response statusCode], session != nil);
-        for (void (^callback)(NSString *) in waiters) callback(session[@"token"]);
-    };
-    if (!url) { complete(nil, nil, nil); return; }
-    NSMutableURLRequest *request=JPTAnonymousRequest(url,nil,nil);
-    request.timeoutInterval = owner.timeoutInterval;
-    JPTLookupRequestMode(request, owner, YES, complete);
-}
-
-#include "JPTAnonymousNames.m"
-
 // Discover only one sibling-canonical hop; no title search or recursive album walk.
 static void JPTFetchAlbumOriginals(NSURLRequest *template, NSData *body, NSSet<NSString *> *uris, void (^done)(NSError *)) {
     if (!JPTResolutionFor(template)) template = JPTBeginResolution(template);
@@ -1974,21 +1887,74 @@ static void JPTArtistRound(NSURLRequest *template, NSData *body, NSDictionary<NS
 }
 
 // contexts: artist URI -> song language (JPTTrackLanguage) that orders its lookup languages.
+// With artist name notes on, every pending artist is queried in all its languages at once (one round); the name is
+// still the first acceptable one in its order, as in the rounds above, and the note candidates are the other
+// acceptable names in list order.
+static void JPTArtistAllLanguages(NSURLRequest *template, NSData *body, NSDictionary<NSString *, NSArray *> *pending,
+                                  NSDictionary<NSString *, NSNumber *> *contexts, void (^done)(NSError *)) {
+    NSMutableDictionary<NSString *, NSMutableSet *> *groups = [NSMutableDictionary dictionary];
+    for (NSString *uri in pending) for (NSString *code in pending[uri]) {
+        if (!groups[code]) groups[code] = [NSMutableSet set];
+        [groups[code] addObject:uri];
+    }
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableDictionary *results = [NSMutableDictionary dictionary], *failures = [NSMutableDictionary dictionary];
+    for (NSString *code in groups) {
+        dispatch_group_enter(group);
+        JPTFetchArtistLanguage(template, body, groups[code], code, ^(NSDictionary *values, NSError *error) {
+            @synchronized (results) { results[code] = values ?: @{}; if (error) failures[code] = error; }
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *firstFailure = [[failures.allKeys sortedArrayUsingSelector:@selector(compare:)] firstObject];
+        NSError *error = firstFailure ? failures[firstFailure] : nil;
+        if (JPTStopped(template)) { done(JPTStopped(template)); return; }
+        JPTLanguagePrefs *prefs = JPTPrefs();
+        NSMutableDictionary *adopted = [NSMutableDictionary dictionary];
+        @synchronized (JPTStorageLock()) {
+            for (NSString *uri in pending) {
+                NSArray *order = pending[uri];
+                JPTTrackLanguage context = [contexts[uri] integerValue];
+                BOOL korean = context == JPTTrackLanguageKo;
+                // Same walk as the rounds: a missing result stops; the last item with a result marks the artist checked
+                NSString *name = nil; NSUInteger index = 0;
+                for (; index < order.count; index++) {
+                    NSString *value = results[order[index]][uri];
+                    if (!value) break;
+                    if (index + 1 == order.count) [gArtistChecked addObject:uri];
+                    if (!value.length) break;
+                    if (JPTAcceptsSpotifyName(value, order[index], korean, prefs)) { name = value; break; }
+                }
+                if (!name) continue;
+                if (index == 0 || !gArtistNames[uri]) adopted[uri] = name;
+                NSMutableArray *alternates = [NSMutableArray array];
+                for (NSString *code in prefs.order) {
+                    NSString *value = results[code][uri];
+                    if ([order containsObject:code] && value.length && JPTAcceptsSpotifyName(value, code, korean, prefs)) [alternates addObject:value];
+                }
+                JPTRecordArtistAlternates(uri, alternates.count ? alternates : @[name]);
+                if (JPTIsTagged(context) && !prefs.strictOrder) JPTRecordTaggedArtist(uri, name);
+            }
+            if (gArtistChecked.count > 5000) [gArtistChecked removeAllObjects];
+        }
+        JPTMergeArtistNames(adopted);
+        done(error);
+    });
+}
+
 static void JPTFetchArtistContexts(NSURLRequest *template, NSData *body, NSDictionary<NSString *, NSNumber *> *contexts, void (^done)(NSError *)) {
     if (!JPTResolutionFor(template)) template = JPTBeginResolution(template);
     NSError *stopped = JPTStopped(template); if (stopped) { done(stopped); return; }
     JPTLanguagePrefs *prefs = JPTPrefs();
-    NSMutableDictionary *pending = [NSMutableDictionary dictionary], *orders = [NSMutableDictionary dictionary];
+    NSMutableDictionary *pending = [NSMutableDictionary dictionary];
     @synchronized (JPTStorageLock()) {
-        for (NSString *uri in contexts) {
-            orders[uri] = JPTArtistLanguageOrder([contexts[uri] integerValue], prefs);
-            if (!gArtistNames[uri] && ![gArtistChecked containsObject:uri]) pending[uri] = orders[uri];
-        }
+        for (NSString *uri in contexts)
+            if (!gArtistNames[uri] && ![gArtistChecked containsObject:uri]) pending[uri] = JPTArtistLanguageOrder([contexts[uri] integerValue], prefs);
     }
-    JPTResolution *state = JPTResolutionFor(template);
-    @synchronized (state) { [state.artistOrders addEntriesFromDictionary:orders]; [state.artistContexts addEntriesFromDictionary:contexts]; }
     if (!pending.count) { done(nil); return; }
-    JPTArtistRound(template, body, pending, contexts, 0, nil, done);
+    if (prefs.bracket) JPTArtistAllLanguages(template, body, pending, contexts, done);
+    else JPTArtistRound(template, body, pending, contexts, 0, nil, done);
 }
 
 static void JPTFetchArtistOriginals(NSURLRequest *template, NSData *body, NSSet *uris, void (^done)(NSError *)) {
@@ -2232,8 +2198,7 @@ static void JPTFinishSearch(NSURLSession *session, NSURLRequest *searchRequest, 
     void (^resolveArtists)(NSError *) = ^(NSError *error) {
         NSDictionary *contexts = JPTResolutionArtistContexts(JPTOriginalSnapshot(), uris, nil);
         JPTFetchArtistContexts(template, templateBody, contexts, ^(NSError *artistError) {
-            NSMutableSet *targets = [uris mutableCopy]; [targets addObjectsFromArray:contexts.allKeys];
-            JPTFinishAnonymousQueries(template, targets, ^{ JPTAppleStep(uris, @{}, ^{ onQueue(artistError); }); });
+            JPTAppleStep(uris, @{}, ^(NSError *appleError) { onQueue(artistError ?: appleError); });
         }); };
     void (^resolveAlbums)(NSError *) = ^(NSError *error) {
         JPTFetchAlbumOriginals(template, templateBody, uris, resolveArtists); };
@@ -2411,11 +2376,8 @@ static void JPTHookDelegate(NSString *name) {
         void (^resolveArtists)(NSError *) = ^(NSError *error) {
             NSDictionary *contexts = JPTResolutionArtistContexts(originals(), state.traitTracks, state.artistURIs);
             JPTFetchArtistContexts(template, state.body, contexts, ^(NSError *artistError) {
-                NSMutableSet *targets = [state.traitTracks mutableCopy]; [targets addObjectsFromArray:contexts.allKeys];
-                JPTFinishAnonymousQueries(template, targets, ^{
-                    // Step d runs last and never fails the response
-                    JPTAppleStep(state.traitTracks, tracks, ^{ onQueue(artistError); });
-                });
+                // Step d runs last; its failure blocks the response only in strict mode
+                JPTAppleStep(state.traitTracks, tracks, ^(NSError *appleError) { onQueue(artistError ?: appleError); });
             });
         };
         void (^resolveAlbums)(NSError *) = ^(NSError *error) {

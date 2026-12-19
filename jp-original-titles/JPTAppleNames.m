@@ -1,5 +1,6 @@
 // Apple Music lookup (plan step 5, iOS): amp-api songs by ISRC and artists by ID, run after the Spotify lookups
-// of one response. Results stay in process memory; every failure passes through, also in strict mode.
+// of one response. Results stay in process memory; a failure passes through, except in strict mode, where an
+// unfinished or failed step blocks the response.
 
 static NSString *const kJPTAppleTokenKey = @"JPOriginalTitlesAppleToken";
 #ifdef JPT_APPLE_TEST_LIMIT
@@ -12,7 +13,7 @@ static const double kJPTAppleRequestTimeout = JPT_APPLE_TEST_TIMEOUT;
 #else
 static const double kJPTAppleRequestTimeout = 3;
 #endif
-static const NSUInteger kJPTAppleConcurrency = 20, kJPTAppleBatch = 25;
+static const NSUInteger kJPTAppleConcurrency = 40, kJPTAppleBatch = 25;
 
 static NSMutableDictionary<NSString *, NSArray<JPTAppleSong *> *> *gAppleSongs;   // "item|ISRC" -> songs (empty: none)
 static NSMutableDictionary<NSString *, JPTAppleArtist *> *gAppleArtists;          // Apple artist ID -> data
@@ -35,7 +36,7 @@ static void JPTClearAppleCache(void) {
 }
 
 @interface JPTAppleRun : NSObject
-@property (atomic) BOOL stopped, finished;
+@property (atomic) BOOL stopped, finished, failed;
 @property (atomic) NSUInteger requests;
 @end
 @implementation JPTAppleRun
@@ -124,17 +125,27 @@ static NSString *gAppleToken;
 static NSUInteger gAppleTokenDownloads;
 static BOOL gAppleTokenStoredAtLaunch, gAppleTokenLoaded;
 
+// The token has its own lock, so a download never holds up readers of the Apple result cache.
+static NSObject *JPTAppleTokenLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
 // Called on the Apple queue. A stored token is reused until it expires or is rejected; a new one is downloaded
-// at most once per process after the first (plan: refetched once per process).
-static NSString *JPTAppleToken(BOOL rejected) {
-    @synchronized (JPTAppleLock()) {
+// at most once per process after the first (plan: refetched once per process). `rejected` is the token a request
+// was refused with: only that token is dropped, so concurrent refusals of one token renew it once. Downloads run
+// one at a time; other requests wait for the result.
+static NSString *JPTAppleToken(NSString *rejected) {
+    @synchronized (JPTAppleTokenLock()) {
         if (!gAppleTokenLoaded) {
             gAppleTokenLoaded = YES;
             NSString *stored = [NSUserDefaults.standardUserDefaults stringForKey:kJPTAppleTokenKey];
             gAppleTokenStoredAtLaunch = stored.length > 0;
             if (JPTAppleTokenUsable(stored)) gAppleToken = stored;
         }
-        if (rejected) gAppleToken = nil;
+        if (rejected && [rejected isEqualToString:gAppleToken]) gAppleToken = nil;
         if (JPTAppleTokenUsable(gAppleToken)) return gAppleToken;
         if (gAppleTokenDownloads >= (gAppleTokenStoredAtLaunch ? 1 : 2)) return nil;
         gAppleTokenDownloads++;
@@ -148,13 +159,16 @@ static NSString *JPTAppleToken(BOOL rejected) {
 #pragma mark - Requests
 
 // amp-api GET; 401 renews the token once; 403 or 429 stops the rest of this response's Apple requests.
+// 404 is a completed answer; any other failure marks the run failed (strict mode blocks on it).
 static void JPTAppleGet(JPTAppleRun *run, NSString *path, void (^done)(NSData *)) {
     [JPTAppleQueue() addOperationWithBlock:^{
         if (run.stopped || run.finished) { done(nil); return; }
         NSData *body = nil;
-        for (int attempt = 0; attempt < 2 && !body && !run.stopped && !run.finished; attempt++) {
-            NSString *token = JPTAppleToken(attempt > 0);
-            if (!token) break;
+        NSString *rejected = nil;
+        BOOL failed = YES;
+        for (int attempt = 0; attempt < 2 && !run.stopped && !run.finished; attempt++) {
+            NSString *token = JPTAppleToken(rejected);
+            if (!token) { JPTLog(@"apple token unavailable"); break; }
             NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[@"https://amp-api.music.apple.com/v1/" stringByAppendingString:path]]];
             request.HTTPShouldHandleCookies = NO;
             [request setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
@@ -164,9 +178,12 @@ static void JPTAppleGet(JPTAppleRun *run, NSString *path, void (^done)(NSData *)
             run.requests++;
             body = JPTAppleFetch(request, &status);
             if (status != 200) body = nil;
+            if (status == 200 || status == 404) { failed = NO; break; }
             if (status == 403 || status == 429) { run.stopped = YES; JPTLog(@"apple HTTP %ld: stop", (long)status); break; }
-            if (status != 401) { if (!body) JPTLog(@"apple request failed HTTP %ld", (long)status); break; }
+            if (status != 401) { JPTLog(@"apple request failed HTTP %ld", (long)status); break; }
+            rejected = token;
         }
+        if (failed) run.failed = YES;
         done(body);
     }];
 }
@@ -187,6 +204,7 @@ static void JPTAppleFetchSongs(JPTAppleRun *run, NSString *item, NSArray<NSStrin
         dispatch_group_enter(group);
         JPTAppleGet(run, path, ^(NSData *body) {
             NSDictionary *songs = body ? JPTAppleParseSongs(body, batch) : nil;
+            if (body && !songs) run.failed = YES;
             if (songs) @synchronized (JPTAppleLock()) {
                 for (NSString *isrc in songs) gAppleSongs[[NSString stringWithFormat:@"%@|%@", item, isrc]] = songs[isrc];
             }
@@ -205,6 +223,7 @@ static void JPTAppleFetchArtists(JPTAppleRun *run, NSString *field, NSArray<NSSt
         dispatch_group_enter(group);
         JPTAppleGet(run, path, ^(NSData *body) {
             NSDictionary *found = body ? JPTAppleParseArtists(body) : nil;
+            if (body && !found) run.failed = YES;
             if (found) @synchronized (JPTAppleLock()) {
                 for (NSString *identifier in batch) {
                     JPTAppleArtist *artist = gAppleArtists[identifier];
@@ -228,10 +247,16 @@ static NSArray<JPTAppleSong *> *JPTAppleCachedSongs(NSString *item, NSString *is
 
 #pragma mark - Step
 
+static void JPTAppleRunStep(NSSet<NSString *> *, NSDictionary<NSString *, JPTTrackInfo *> *, void (^)(NSError *));
 // uris: response tracks; tracks: the client's own TRACK_V4 (empty for search, which uses the lookup cache).
-static void JPTAppleStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JPTTrackInfo *> *tracks, void (^done)(void)) {
+// done receives an error when the step did not finish in time or a request failed; callers block only in strict mode.
+// The step runs off Spotify's network callback threads.
+static void JPTAppleStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JPTTrackInfo *> *tracks, void (^done)(NSError *)) {
+    if (!JPTPrefs().apple) { done(nil); return; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ JPTAppleRunStep(uris, tracks, done); });
+}
+static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JPTTrackInfo *> *tracks, void (^done)(NSError *)) {
     JPTLanguagePrefs *prefs = JPTPrefs();
-    if (!prefs.apple) { done(); return; }
     NSDictionary *snapshot = JPTOriginalSnapshot(), *names = JPTArtistNamesSnapshot();
     NSDictionary *source = tracks.count ? tracks : snapshot;
     NSMutableArray<NSArray *> *titleJobs = [NSMutableArray array], *artistJobs = [NSMutableArray array];
@@ -258,7 +283,7 @@ static void JPTAppleStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JPTTr
             if (latin.length) [artistJobs addObject:@[own, artist[1], latin]];
         }
     }
-    if (!titleJobs.count && !artistJobs.count) { done(); return; }
+    if (!titleJobs.count && !artistJobs.count) { done(nil); return; }
 
     JPTAppleRun *run = [JPTAppleRun new];
     NSDate *started = NSDate.date;
@@ -267,7 +292,9 @@ static void JPTAppleStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JPTTr
     void (^finish)(BOOL) = ^(BOOL apply) {
         @synchronized (gate) { if (completed) return; completed = YES; run.finished = YES; }
         if (!apply) JPTLog(@"apple step limit reached after %.2f s; delivered without Apple names", -started.timeIntervalSinceNow);
-        done();
+        NSError *error = !apply ? JPTLookupFailureError(JPTLookupExhausted, @"Apple Music lookup did not finish in time")
+            : run.failed ? JPTLookupFailureError(JPTLookupExhausted, @"Apple Music lookup failed") : nil;
+        done(error);
     };
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kJPTAppleStepLimit * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ finish(NO); });

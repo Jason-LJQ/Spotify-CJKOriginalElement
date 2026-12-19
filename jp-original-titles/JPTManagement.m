@@ -159,7 +159,7 @@ static NSString *JPTUsersPath(void);
 static BOOL JPTDatabaseIsOpen(void);
 
 static NSString *JPTDiagnosticSummary(void) {
-    NSMutableArray *lines = [NSMutableArray arrayWithObjects:@"JPOriginalTitles", kJPTBuild,
+    NSMutableArray *lines = [NSMutableArray arrayWithObjects:@"CJK Original Element (JPOriginalTitles)", kJPTBuild,
         [@"Build: " stringByAppendingString:kJPTBuildID],
         [NSString stringWithFormat:@"Spotify %@ (%@)", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?",
          [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?"],
@@ -369,7 +369,7 @@ static void JPTScheduleMetadataPrompt(void) {
         [alert addAction:[UIAlertAction actionWithTitle:@"Confirm" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             if (!JPTMetadataPromptChoice(defaults, YES)) {
                 UIAlertController *error = [UIAlertController alertControllerWithTitle:@"Reset Not Saved"
-                    message:@"Spotify will stay open. You can retry from Settings and privacy → Original Titles."
+                    message:@"Spotify will stay open. You can retry from Settings and privacy → CJK Original Element."
                     preferredStyle:UIAlertControllerStyleAlert];
                 [error addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
                 [weakAlert dismissViewControllerAnimated:YES completion:^{ [host presentViewController:error animated:YES completion:nil]; }];
@@ -399,190 +399,246 @@ static void JPTInstallMetadataPrompt(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ JPTScheduleMetadataPrompt(); });
 }
 
-// Language list: drag to reorder, tap to check; at least one item stays checked.
-@interface JPTLanguageListController : UITableViewController
-@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *items;
-@property (nonatomic, copy) void (^changed)(void);
-@end
+static NSString *JPTLanguageDetail(NSString *code) {
+    NSString *store = @{@"zh-Hans": @"China mainland", @"zh-TW": @"Taiwan", @"zh-HK": @"Hong Kong", @"ja": @"Japan", @"ko": @"South Korea"}[code];
+    return [NSString stringWithFormat:@"Spotify %@ · Apple Music %@", code, store ?: @"?"];
+}
 
-@implementation JPTLanguageListController
-- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"Languages";
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.items = [NSMutableArray array];
-    for (NSDictionary *item in JPTValidLanguageList([NSUserDefaults.standardUserDefaults objectForKey:kJPTLanguageListKey]))
-        [self.items addObject:[item mutableCopy]];
-    self.tableView.editing = YES;
-    self.tableView.allowsSelectionDuringEditing = YES;
-}
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.items.count; }
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"Each item is a Spotify lookup language and an Apple Music storefront. Drag to change the order; tap to turn an item on or off. At least one item stays on. Unless Follow List Order is on, songs tagged Japanese, Chinese or Korean use their own language first.";
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    NSDictionary *item = self.items[index.row];
-    BOOL on = [item[@"enabled"] boolValue];
-    cell.textLabel.text = JPTLanguageTitle(item[@"code"]);
-    cell.textLabel.textColor = on ? [UIColor labelColor] : [UIColor secondaryLabelColor];
-    UIImageView *mark = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle"]];
-    mark.tintColor = on ? [UIColor systemGreenColor] : [UIColor tertiaryLabelColor];
-    cell.imageView.image = mark.image; cell.imageView.tintColor = mark.tintColor;
-    cell.accessibilityIdentifier = [@"jpt.language." stringByAppendingString:item[@"code"]];
-    cell.accessibilityValue = on ? @"On" : @"Off";
-    cell.showsReorderControl = YES;
-    return cell;
-}
-- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)index { return UITableViewCellEditingStyleNone; }
-- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)index { return NO; }
-- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)index { return YES; }
-- (void)save {
-    JPTSaveLanguageSetting(NSUserDefaults.standardUserDefaults, kJPTLanguageListKey, [self.items copy]);
-    if (self.changed) self.changed();
-}
-- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to {
-    NSMutableDictionary *item = self.items[from.row];
-    [self.items removeObjectAtIndex:from.row]; [self.items insertObject:item atIndex:to.row];
-    [self save];
-}
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)index {
-    [tableView deselectRowAtIndexPath:index animated:YES];
-    NSMutableDictionary *item = self.items[index.row];
-    BOOL on = [item[@"enabled"] boolValue];
-    NSUInteger enabled = 0;
-    for (NSDictionary *other in self.items) enabled += [other[@"enabled"] boolValue];
-    if (on && enabled == 1) return;
-    item[@"enabled"] = @(!on);
-    [self save];
-    [tableView reloadRowsAtIndexPaths:@[index] withRowAnimation:UITableViewRowAnimationNone];
-}
-@end
-
-@interface JPTManagementController : UITableViewController
-@property (nonatomic) BOOL resetPlugin;
-@property (nonatomic) BOOL resetMetadata;
-@property (nonatomic) BOOL resetPlayback;
-@end
-
-static char kJPTSettingKey;
-
-@implementation JPTManagementController
-- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"Original Titles";
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Apply" style:UIBarButtonItemStyleDone target:self action:@selector(apply)];
-    self.navigationItem.rightBarButtonItem.accessibilityIdentifier = @"jpt.apply";
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Done" style:UIBarButtonItemStylePlain target:self action:@selector(close)];
-}
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self refresh]; }
-- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
-- (void)refresh {
-    self.navigationItem.rightBarButtonItem.enabled = self.resetPlugin || self.resetMetadata || self.resetPlayback;
-    [self.tableView reloadData];
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 4 : section == 1 ? 4 : section == 2 ? 3 : section == 3 ? 2 : 6; }
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return @[@"Status", @"Diagnostics", @"Reset Options", @"Name Display", @"Original Names"][section]; }
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 1) return @"Logging is off by default. Logs may include track names and URIs. No authentication tokens or full responses are recorded. Two log files are retained, up to 1 MB each.";
-    if (section == 4) return @"Changes apply to new lookups at once. Names Spotify and the plugin already stored keep the previous result, so the matching resets are selected for you: tap Apply to reset, or deselect them.";
-    if (section == 2) return @"Select independent reset options, then tap Apply. Apply saves the request and closes the app immediately. Reopen Spotify to complete the reset. Metadata reset requires online resync and may discard unsynced offline changes. Playback resume reset deletes the saved queue and position without a backup. Select both metadata and playback resume resets to fix stale restored titles. Login, settings and audio files are kept.";
-    return nil;
-}
-- (void)checkbox:(UITableViewCell *)cell selected:(BOOL)selected identifier:(NSString *)identifier {
-    UIImageView *box = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:selected ? @"checkmark.square.fill" : @"square"]];
-    box.tintColor = selected ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
-    box.frame = CGRectMake(0, 0, 24, 24);
-    cell.accessoryView = box;
-    cell.accessibilityIdentifier = identifier;
-    cell.accessibilityValue = selected ? @"Selected" : @"Not selected";
-    if (selected) cell.accessibilityTraits |= UIAccessibilityTraitSelected;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
+static UITableViewCell *JPTCell(NSString *title, NSString *detail) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.textLabel.text = title; cell.detailTextLabel.text = detail;
     cell.textLabel.numberOfLines = 0; cell.detailTextLabel.numberOfLines = 0;
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    if (index.section == 0) {
-        cell.textLabel.text = @[@"Version", @"Network Hooks", @"Plugin Cache", @"Last Reset"][index.row];
-        if (index.row == 0) cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · Spotify %@", kJPTBuild, kJPTBuildID, [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"];
-        if (index.row == 1) cell.detailTextLabel.text = [NSString stringWithFormat:@"Core %@ · HttpClient %@", JPTDelegateHooked(@"SPTCoreURLSessionDataDelegate") ? @"installed" : @"unavailable", JPTDelegateHooked(@"Connectivity_HttpClientKit.HttpClientURLSession") ? @"installed" : @"unavailable"];
-        if (index.row == 2) cell.detailTextLabel.text = JPTStorageSummary();
-        if (index.row == 3) cell.detailTextLabel.text = JPTResetSummary();
-    } else if (index.section == 1) {
-        cell.textLabel.text = @[@"Diagnostic Logging", @"Strict Mode", @"Export Diagnostics", @"Clear Logs"][index.row];
-        if (index.row == 0) {
-            cell.accessibilityIdentifier = @"jpt.logging";
-            UISwitch *toggle = [UISwitch new]; toggle.on = atomic_load(&gJPTLogging); toggle.accessibilityIdentifier = @"jpt.logging";
-            [toggle addTarget:self action:@selector(loggingChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
-        } else if (index.row == 1) {
-            cell.detailTextLabel.text = @"Fail the request when an original-name lookup fails instead of delivering names without enhancement. Pages may fail to load.";
-            cell.accessibilityIdentifier = @"jpt.strict";
-            UISwitch *toggle = [UISwitch new]; toggle.on = JPTStrictMode(); toggle.accessibilityIdentifier = @"jpt.strict";
-            [toggle addTarget:self action:@selector(strictChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
-        } else cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    } else if (index.section == 4) {
-        JPTLanguagePrefs *prefs = JPTPrefs();
-        if (index.row == 1) {
-            cell.textLabel.text = @"Languages";
-            cell.detailTextLabel.text = JPTLanguageSummary(prefs);
-            cell.accessibilityIdentifier = @"jpt.languages";
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            return cell;
-        }
-        NSArray *keys = @[kJPTAppleLookupKey, @"", kJPTStrictOrderKey, kJPTForeignTracksKey, kJPTBracketNamesKey, kJPTTranscriptionsKey];
-        NSArray *titles = @[@"Apple Music Lookup", @"", @"Follow List Order", @"Check Songs Tagged in Other Languages",
-                            @"Add Other Names in Brackets", @"Accept Transcriptions"];
-        NSArray *details = @[
-            @"When Spotify has no original name, look up the song by ISRC and its artists in Apple Music. Sends ISRCs and Apple artist IDs to Apple; nothing about your account.",
-            @"",
-            @"Use the list order for every song. When off, songs tagged Japanese, Chinese or Korean use that language first. When on and Chinese comes first, Japanese artists may show Chinese names.",
-            @"Songs tagged English or another language take only Chinese names with Han characters from Apple Music, and only from artists with Chinese, Japanese or Korean songs. Needs a Chinese item in the list.",
-            @"Show another name in brackets after an artist name, such as カノエラナ（鹿江罗奈）, or the name Spotify showed when there is no other and the name has no Han characters, such as ツユ（TUYU）.",
-            @"Accept katakana-only and Hangul-only names without language evidence. Western artists and songs may then show transcriptions."];
-        BOOL values[6] = {prefs.apple, NO, prefs.strictOrder, prefs.foreignTracks, prefs.bracket, prefs.transcriptions};
-        cell.textLabel.text = titles[index.row]; cell.detailTextLabel.text = details[index.row];
-        NSString *identifier = [@"jpt.names." stringByAppendingString:@[@"apple", @"", @"strict", @"foreign", @"bracket", @"transcriptions"][index.row]];
-        cell.accessibilityIdentifier = identifier;
-        UISwitch *toggle = [UISwitch new]; toggle.on = values[index.row]; toggle.accessibilityIdentifier = identifier;
-        toggle.tag = index.row; objc_setAssociatedObject(toggle, &kJPTSettingKey, keys[index.row], OBJC_ASSOCIATION_COPY_NONATOMIC);
-        [toggle addTarget:self action:@selector(nameSettingChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
-    } else if (index.section == 3 && index.row == 1) {
-        cell.textLabel.text = @"Show Original and Previous Artist Names in Credits";
-        cell.detailTextLabel.text = @"Show renamed Credits artists as Original name\uFF5CPrevious name. Turn off to show only the original name.";
-        cell.accessibilityIdentifier = @"jpt.combineCreditArtists";
-        UISwitch *toggle = [UISwitch new]; toggle.on = JPTCombineCreditArtists(); toggle.accessibilityIdentifier = @"jpt.combineCreditArtists";
-        [toggle addTarget:self action:@selector(combineCreditArtistsChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
-    } else if (index.section == 3) {
-        cell.textLabel.text = @"Show Original and Previous Song Titles";
-        cell.detailTextLabel.text = @"Show changed songs as Original title\uFF5CPrevious title. Turn off to show only the original title.";
-        cell.accessibilityIdentifier = @"jpt.combineTitles";
-        UISwitch *toggle = [UISwitch new]; toggle.on = JPTCombineTitles(); toggle.accessibilityIdentifier = @"jpt.combineTitles";
-        [toggle addTarget:self action:@selector(combineTitlesChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
-    } else {
-        cell.textLabel.text = @[@"Reset Plugin Cache", @"Reset Spotify Metadata and Library Index", @"Reset Playback Resume State"][index.row];
-        if (index.row == 0) {
-            cell.detailTextLabel.text = @"Clear stored artist names, previous metadata and in-memory lookups.";
-            [self checkbox:cell selected:self.resetPlugin identifier:@"jpt.reset.plugin"];
-        } else if (index.row == 1) {
-            cell.detailTextLabel.text = @"Spotify must resync online. Plugin data is kept unless selected separately.";
-            [self checkbox:cell selected:self.resetMetadata identifier:@"jpt.reset.metadata"];
-        } else {
-            cell.detailTextLabel.text = @"Delete the saved playback queue and position. No backup is created.";
-            [self checkbox:cell selected:self.resetPlayback identifier:@"jpt.reset.playback"];
-        }
-    }
     return cell;
 }
+static UITableViewCell *JPTLinkCell(NSString *title, NSString *detail, NSString *identifier) {
+    UITableViewCell *cell = JPTCell(title, detail);
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessibilityIdentifier = identifier;
+    return cell;
+}
+static char kJPTSettingKey;
+static UITableViewCell *JPTSwitchCell(NSString *title, NSString *detail, BOOL on, BOOL enabled, NSString *identifier,
+                                      id target, SEL action, NSString *key) {
+    UITableViewCell *cell = JPTCell(title, detail);
+    cell.accessibilityIdentifier = identifier;
+    UISwitch *toggle = [UISwitch new]; toggle.on = on; toggle.enabled = enabled; toggle.accessibilityIdentifier = identifier;
+    if (key) objc_setAssociatedObject(toggle, &kJPTSettingKey, key, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [toggle addTarget:target action:action forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    if (!enabled) { cell.textLabel.textColor = [UIColor tertiaryLabelColor]; cell.detailTextLabel.textColor = [UIColor tertiaryLabelColor]; }
+    return cell;
+}
+
+// Cache clears suggested by setting changes in this session of the management pages. Nothing is selected
+// behind the user's back: the root page shows a banner, and the Clear Caches page shows the suggestions checked.
+@interface JPTManagementState : NSObject
+@property (nonatomic) BOOL suggestPlugin, suggestMetadata, bannerDismissed;
+@end
+@implementation JPTManagementState
+@end
+
+@interface JPTPage : UITableViewController
+@property (nonatomic, strong) JPTManagementState *state;
+@end
+@implementation JPTPage
+- (instancetype)initWithState:(JPTManagementState *)state {
+    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) self.state = state;
+    return self;
+}
+- (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor = [UIColor systemGroupedBackgroundColor]; }
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.tableView reloadData]; }
 - (void)message:(NSString *)title body:(NSString *)body {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:body preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+// Spotify keeps names it already received; the language settings also leave stored plugin names behind.
+- (void)suggestPlugin:(BOOL)plugin {
+    self.state.suggestMetadata = YES;
+    if (plugin) self.state.suggestPlugin = YES;
+    self.state.bannerDismissed = NO;
+}
+- (void)nameSettingChanged:(UISwitch *)toggle {
+    NSString *key = objc_getAssociatedObject(toggle, &kJPTSettingKey);
+    JPTSaveLanguageSetting([NSUserDefaults standardUserDefaults], key, @(toggle.on));
+    [self suggestPlugin:JPTSettingPreselectsPluginReset(key)];
+    [self.tableView reloadData];
+}
+@end
+
+// Language list: items in use (drag to reorder, remove) and items not used (tap to add); one item stays in use.
+@interface JPTLanguageListController : JPTPage
+@property (nonatomic, strong) NSMutableArray<NSString *> *used, *unused;
+@end
+@implementation JPTLanguageListController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Language Priority";
+    self.used = [NSMutableArray array]; self.unused = [NSMutableArray array];
+    for (NSDictionary *item in JPTValidLanguageList([NSUserDefaults.standardUserDefaults objectForKey:kJPTLanguageListKey]))
+        [[item[@"enabled"] boolValue] ? self.used : self.unused addObject:item[@"code"]];
+    self.tableView.editing = YES;
+    self.tableView.allowsSelectionDuringEditing = YES;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section ? self.unused.count : self.used.count; }
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return section ? @"Not Used" : @"In Use"; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section) return self.unused.count ? @"Tap to add a language." : nil;
+    return @"Names come from the first language that has one. Songs tagged with a language use it first, unless Follow List Order is on.";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
+    NSString *code = (index.section ? self.unused : self.used)[index.row];
+    UITableViewCell *cell = JPTCell(JPTLanguageTitle(code), JPTLanguageDetail(code));
+    if (index.section) cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessibilityIdentifier = [@"jpt.language." stringByAppendingString:code];
+    cell.accessibilityValue = index.section ? @"Not used" : [NSString stringWithFormat:@"In use, position %ld", (long)index.row + 1];
+    return cell;
+}
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)index {
+    if (index.section) return UITableViewCellEditingStyleInsert;
+    return self.used.count > 1 ? UITableViewCellEditingStyleDelete : UITableViewCellEditingStyleNone;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)index { return @"Remove"; }
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)index { return index.section == 0; }
+- (NSIndexPath *)tableView:(UITableView *)tableView targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)from toProposedIndexPath:(NSIndexPath *)to {
+    return to.section == 0 ? to : [NSIndexPath indexPathForRow:self.used.count - 1 inSection:0];
+}
+- (void)save {
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSString *code in self.used) [items addObject:@{@"code": code, @"enabled": @YES}];
+    for (NSString *code in self.unused) [items addObject:@{@"code": code, @"enabled": @NO}];
+    JPTSaveLanguageSetting(NSUserDefaults.standardUserDefaults, kJPTLanguageListKey, items);
+    [self suggestPlugin:YES];
+}
+- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to {
+    NSString *code = self.used[from.row];
+    [self.used removeObjectAtIndex:from.row]; [self.used insertObject:code atIndex:to.row];
+    [self save];
+    dispatch_async(dispatch_get_main_queue(), ^{ [tableView reloadData]; });
+}
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)index {
+    if (style == UITableViewCellEditingStyleDelete && index.section == 0 && self.used.count > 1) {
+        [self.unused addObject:self.used[index.row]]; [self.used removeObjectAtIndex:index.row];
+    } else if (style == UITableViewCellEditingStyleInsert && index.section == 1) {
+        [self.used addObject:self.unused[index.row]]; [self.unused removeObjectAtIndex:index.row];
+    } else return;
+    [self save];
+    [tableView reloadData];
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)index {
+    [tableView deselectRowAtIndexPath:index animated:YES];
+    if (index.section == 1) [self tableView:tableView commitEditingStyle:UITableViewCellEditingStyleInsert forRowAtIndexPath:index];
+}
+@end
+
+@interface JPTMatchingRulesController : JPTPage
+@end
+@implementation JPTMatchingRulesController
+- (void)viewDidLoad { [super viewDidLoad]; self.title = @"Matching Rules"; }
+- (BOOL)showsForeign { return JPTChineseItems(JPTPrefs()).count > 0; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return self.showsForeign ? 3 : 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 1; }
+- (NSInteger)kindOf:(NSInteger)section { return section == 0 ? 0 : self.showsForeign && section == 1 ? 1 : 2; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    NSInteger kind = [self kindOf:section];
+    if (kind == 0) return @"When off, songs tagged Japanese, Chinese or Korean look up their own language first. When on and Chinese comes first, Japanese artists may show Chinese names.";
+    if (kind == 1) return JPTPrefs().apple
+        ? @"Only names with Han characters from Chinese storefronts, by artists who also have Chinese, Japanese or Korean songs. Western songs are left as they are."
+        : @"Needs Apple Music, which is off.";
+    return @"Names written only in katakana or Hangul are then taken without language evidence, so Western artists and songs may show transcriptions such as テイラー・スウィフト.";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
+    JPTLanguagePrefs *prefs = JPTPrefs();
+    NSInteger kind = [self kindOf:index.section];
+    if (kind == 0) return JPTSwitchCell(@"Follow List Order", @"Use the list order for every song.", prefs.strictOrder, YES,
+                                        @"jpt.names.strict", self, @selector(nameSettingChanged:), kJPTStrictOrderKey);
+    if (kind == 1) return JPTSwitchCell(@"Songs Tagged in Other Languages", @"Chinese names for songs tagged English or another language.",
+                                        prefs.foreignTracks, prefs.apple, @"jpt.names.foreign", self, @selector(nameSettingChanged:), kJPTForeignTracksKey);
+    return JPTSwitchCell(@"Accept Transcriptions", @"Accept katakana-only and Hangul-only names.", prefs.transcriptions, YES,
+                         @"jpt.names.transcriptions", self, @selector(nameSettingChanged:), kJPTTranscriptionsKey);
+}
+@end
+
+@interface JPTClearCachesController : JPTPage
+@property (nonatomic) BOOL plugin, metadata, playback;
+@end
+@implementation JPTClearCachesController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Clear Caches";
+    self.plugin = self.state.suggestPlugin; self.metadata = self.state.suggestMetadata;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section ? 1 : 3; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section) return @"Spotify closes when you apply. Reopen it to finish clearing. Login, settings and downloaded audio are kept.";
+    return self.state.suggestPlugin || self.state.suggestMetadata
+        ? @"Checked for your recent setting changes. Metadata must resync online and may drop unsynced offline changes. Playback state has no backup."
+        : @"Metadata must resync online and may drop unsynced offline changes. Playback state has no backup.";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
+    if (index.section) {
+        BOOL any = self.plugin || self.metadata || self.playback;
+        UITableViewCell *cell = JPTCell(@"Apply and Close Spotify", nil);
+        cell.textLabel.textColor = any ? [UIColor systemRedColor] : [UIColor tertiaryLabelColor];
+        cell.selectionStyle = any ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+        cell.accessibilityIdentifier = @"jpt.apply";
+        if (!any) cell.accessibilityTraits |= UIAccessibilityTraitNotEnabled;
+        return cell;
+    }
+    NSArray *titles = @[@"Plugin Cache", @"Spotify Metadata", @"Playback Resume State"];
+    NSArray *details = @[@"Stored artist names and previous names.", @"Names and library index Spotify has cached.", @"Saved queue and position."];
+    BOOL selected = index.row == 0 ? self.plugin : index.row == 1 ? self.metadata : self.playback;
+    UITableViewCell *cell = JPTCell(titles[index.row], details[index.row]);
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    cell.accessibilityIdentifier = @[@"jpt.reset.plugin", @"jpt.reset.metadata", @"jpt.reset.playback"][index.row];
+    cell.accessibilityValue = selected ? @"Selected" : @"Not selected";
+    if (selected) cell.accessibilityTraits |= UIAccessibilityTraitSelected;
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)index {
+    [tableView deselectRowAtIndexPath:index animated:YES];
+    if (index.section) { [self apply]; return; }
+    if (index.row == 0) self.plugin = !self.plugin;
+    if (index.row == 1) self.metadata = !self.metadata;
+    if (index.row == 2) self.playback = !self.playback;
+    [tableView reloadData];
+}
+- (void)apply {
+    if (!self.plugin && !self.metadata && !self.playback) return;
+    if (!JPTSaveResetRequest([NSUserDefaults standardUserDefaults], self.plugin, self.metadata, self.playback)) {
+        [self message:@"Apply Failed" body:@"The request could not be saved. Spotify stays open."]; return;
+    }
+    JPTLog(@"Apply: selected caches saved; quitting");
+    dispatch_sync(JPTLogQueue(), ^{});
+    exit(EXIT_SUCCESS);
+}
+@end
+
+@interface JPTDiagnosticsController : JPTPage
+@end
+@implementation JPTDiagnosticsController
+- (void)viewDidLoad { [super viewDidLoad]; self.title = @"Diagnostics"; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 2 ? 2 : 1; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) return @"Off by default. Logs may include track names and URIs, never tokens or full responses. Two files of up to 1 MB are kept.";
+    if (section == 1) return @"When a name lookup fails or Apple Music takes over 5 seconds, the page fails to load instead of showing names without enhancement.";
+    return nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
+    if (index.section == 0) return JPTSwitchCell(@"Diagnostic Logging", nil, atomic_load(&gJPTLogging), YES, @"jpt.logging", self, @selector(loggingChanged:), nil);
+    if (index.section == 1) return JPTSwitchCell(@"Strict Mode", @"Fail pages when a lookup fails.", JPTStrictMode(), YES, @"jpt.strict", self, @selector(strictChanged:), nil);
+    UITableViewCell *cell = JPTCell(index.row ? @"Clear Logs" : @"Export Diagnostics", nil);
+    cell.textLabel.textColor = [UIColor systemBlueColor];
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessibilityIdentifier = index.row ? @"jpt.clearLogs" : @"jpt.export";
+    return cell;
 }
 - (void)loggingChanged:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults] setBool:toggle.on forKey:kJPTLoggingKey];
@@ -590,38 +646,6 @@ static char kJPTSettingKey;
     if (toggle.on) JPTLog(@"diagnostics enabled\n%@", JPTDiagnosticSummary());
 }
 - (void)strictChanged:(UISwitch *)toggle { JPTSetStrictMode([NSUserDefaults standardUserDefaults], toggle.on); }
-- (void)combineTitlesChanged:(UISwitch *)toggle {
-    JPTSetCombineTitles([NSUserDefaults standardUserDefaults], toggle.on);
-    // Cached titles keep the previous display; preselect the metadata reset but leave Apply to the user.
-    self.resetMetadata = YES; [self refresh];
-    [self message:@"Title Display Changed" body:@"New titles use this setting now. Titles cached by Spotify keep the previous display until its metadata is reset. Reset Spotify Metadata is selected: tap Apply to reset, or deselect it to keep the cache."];
-}
-- (void)combineCreditArtistsChanged:(UISwitch *)toggle {
-    JPTSetCombineCreditArtists([NSUserDefaults standardUserDefaults], toggle.on);
-    // Spotify caches Credits like titles; preselect the metadata reset but leave Apply to the user.
-    self.resetMetadata = YES; [self refresh];
-    [self message:@"Credits Display Changed" body:@"New Credits use this setting now. Credits cached by Spotify keep the previous display until its metadata is reset. Reset Spotify Metadata is selected: tap Apply to reset, or deselect it to keep the cache."];
-}
-- (void)nameSettingChanged:(UISwitch *)toggle {
-    NSString *key = objc_getAssociatedObject(toggle, &kJPTSettingKey);
-    JPTSaveLanguageSetting([NSUserDefaults standardUserDefaults], key, @(toggle.on));
-    [self preselectFor:key];
-}
-- (void)preselectFor:(NSString *)key {
-    self.resetMetadata = YES;
-    if (JPTSettingPreselectsPluginReset(key)) self.resetPlugin = YES;
-    [self refresh];
-}
-- (void)apply {
-    if (!self.resetPlugin && !self.resetMetadata && !self.resetPlayback) return;
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if (!JPTSaveResetRequest(defaults, self.resetPlugin, self.resetMetadata, self.resetPlayback)) {
-        [self message:@"Apply Failed" body:@"The reset request could not be saved. The app will stay open."]; return;
-    }
-    JPTLog(@"Apply: selected caches saved; quitting");
-    dispatch_sync(JPTLogQueue(), ^{});
-    exit(EXIT_SUCCESS);
-}
 - (void)exportFrom:(UITableViewCell *)cell {
     NSString *summary = JPTDiagnosticSummary();
     dispatch_async(JPTLogQueue(), ^{
@@ -649,26 +673,133 @@ static char kJPTSettingKey;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)index {
     [tableView deselectRowAtIndexPath:index animated:YES];
-    if (index.section == 1 && index.row == 2) [self exportFrom:[tableView cellForRowAtIndexPath:index]];
-    if (index.section == 1 && index.row == 3) {
-        dispatch_async(JPTLogQueue(), ^{
-            [[NSFileManager defaultManager] removeItemAtPath:JPTLogPath() error:nil];
-            [[NSFileManager defaultManager] removeItemAtPath:[JPTLogPath() stringByAppendingString:@".1"] error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{ [self message:@"Logs Cleared" body:@"The diagnostic logging setting is unchanged."]; });
-        });
-    }
-    if (index.section == 4 && index.row == 1) {
-        JPTLanguageListController *list = [JPTLanguageListController new];
-        __weak JPTManagementController *weakSelf = self;
-        list.changed = ^{ [weakSelf preselectFor:kJPTLanguageListKey]; };
-        [self.navigationController pushViewController:list animated:YES];
-        return;
-    }
     if (index.section != 2) return;
-    if (index.row == 0) self.resetPlugin = !self.resetPlugin;
-    if (index.row == 1) self.resetMetadata = !self.resetMetadata;
-    if (index.row == 2) self.resetPlayback = !self.resetPlayback;
-    [self refresh];
+    if (index.row == 0) { [self exportFrom:[tableView cellForRowAtIndexPath:index]]; return; }
+    dispatch_async(JPTLogQueue(), ^{
+        [[NSFileManager defaultManager] removeItemAtPath:JPTLogPath() error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:[JPTLogPath() stringByAppendingString:@".1"] error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self message:@"Logs Cleared" body:@"The logging setting is unchanged."]; });
+    });
+}
+@end
+
+typedef NS_ENUM(NSInteger, JPTRootSection) { JPTRootBanner, JPTRootNames, JPTRootDisplay, JPTRootAdvanced, JPTRootMaintenance, JPTRootAbout };
+
+@interface JPTManagementController : JPTPage
+@end
+@implementation JPTManagementController
+- (instancetype)init { return [super initWithState:[JPTManagementState new]]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"CJK Original Element";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Done" style:UIBarButtonItemStylePlain target:self action:@selector(close)];
+}
+- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (BOOL)showsBanner { return (self.state.suggestPlugin || self.state.suggestMetadata) && !self.state.bannerDismissed; }
+- (NSArray<NSNumber *> *)sections {
+    NSMutableArray *sections = [NSMutableArray array];
+    if (self.showsBanner) [sections addObject:@(JPTRootBanner)];
+    [sections addObjectsFromArray:@[@(JPTRootNames), @(JPTRootDisplay), @(JPTRootAdvanced), @(JPTRootMaintenance), @(JPTRootAbout)]];
+    return sections;
+}
+- (JPTRootSection)kindOf:(NSInteger)section { return [self.sections[section] integerValue]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return self.sections.count; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    switch ([self kindOf:section]) {
+        case JPTRootBanner: return 1;
+        case JPTRootNames: return 2;
+        case JPTRootDisplay: return 3;
+        case JPTRootAdvanced: return 1;
+        case JPTRootMaintenance: return 1;
+        case JPTRootAbout: return 5;
+    }
+    return 0;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return @{@(JPTRootNames): @"Names", @(JPTRootDisplay): @"Display", @(JPTRootAdvanced): @"Advanced",
+             @(JPTRootMaintenance): @"Maintenance", @(JPTRootAbout): @"About"}[@([self kindOf:section])];
+}
+- (UITableViewCell *)bannerCell {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.backgroundColor = [[UIColor systemYellowColor] colorWithAlphaComponent:0.18];
+    UILabel *label = [UILabel new];
+    label.text = @"Some changes show everywhere only after clearing caches.";
+    label.numberOfLines = 0; label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    UIButton *clear = [UIButton buttonWithType:UIButtonTypeSystem], *later = [UIButton buttonWithType:UIButtonTypeSystem];
+    [clear setTitle:@"Clear Now…" forState:UIControlStateNormal]; clear.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [later setTitle:@"Later" forState:UIControlStateNormal];
+    clear.accessibilityIdentifier = @"jpt.banner.clear"; later.accessibilityIdentifier = @"jpt.banner.later";
+    [clear addTarget:self action:@selector(openClear) forControlEvents:UIControlEventTouchUpInside];
+    [later addTarget:self action:@selector(dismissBanner) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[clear, later, [UIView new]]];
+    buttons.spacing = 24;
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[label, buttons]];
+    stack.axis = UILayoutConstraintAxisVertical; stack.spacing = 6;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:stack];
+    UILayoutGuide *margins = cell.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[[stack.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor], [stack.topAnchor constraintEqualToAnchor:margins.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor]]];
+    cell.accessibilityIdentifier = @"jpt.banner";
+    return cell;
+}
+- (void)openClear {
+    [self.navigationController pushViewController:[[JPTClearCachesController alloc] initWithState:self.state] animated:YES];
+}
+- (void)dismissBanner { self.state.bannerDismissed = YES; [self.tableView reloadData]; }
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)index {
+    JPTLanguagePrefs *prefs = JPTPrefs();
+    switch ([self kindOf:index.section]) {
+        case JPTRootBanner: return [self bannerCell];
+        case JPTRootNames:
+            if (index.row == 0) return JPTLinkCell(@"Language Priority", JPTLanguageSummary(prefs), @"jpt.languages");
+            return JPTSwitchCell(@"Apple Music", @"Fill in names Spotify does not have.", prefs.apple, YES, @"jpt.names.apple",
+                                 self, @selector(nameSettingChanged:), kJPTAppleLookupKey);
+        case JPTRootDisplay:
+            if (index.row == 0) return JPTSwitchCell(@"Show Previous Titles", @"Changed songs show as Original｜Previous.",
+                                                     JPTCombineTitles(), YES, @"jpt.combineTitles", self, @selector(combineTitlesChanged:), nil);
+            if (index.row == 1) return JPTSwitchCell(@"Show Previous Credits Artists", @"Renamed Credits artists show as Original｜Previous.",
+                                                     JPTCombineCreditArtists(), YES, @"jpt.combineCreditArtists", self, @selector(combineCreditArtistsChanged:), nil);
+            return JPTSwitchCell(@"Artist Name Notes", @"Add another name in brackets, as in ツユ（TUYU）.", prefs.bracket, YES,
+                                 @"jpt.names.bracket", self, @selector(nameSettingChanged:), kJPTBracketNamesKey);
+        case JPTRootAdvanced: {
+            NSMutableArray *on = [NSMutableArray array];
+            if (prefs.strictOrder) [on addObject:@"Follow List Order"];
+            if (prefs.foreignTracks && prefs.apple && JPTChineseItems(prefs).count) [on addObject:@"Other Languages"];
+            if (prefs.transcriptions) [on addObject:@"Transcriptions"];
+            return JPTLinkCell(@"Matching Rules", on.count ? [on componentsJoinedByString:@" · "] : @"Defaults", @"jpt.matching");
+        }
+        case JPTRootMaintenance: return JPTLinkCell(@"Clear Caches", @"Spotify closes when you apply.", @"jpt.clear");
+        case JPTRootAbout: break;
+    }
+    if (index.row == 4) return JPTLinkCell(@"Diagnostics", [NSString stringWithFormat:@"Logging %@ · Strict mode %@",
+        atomic_load(&gJPTLogging) ? @"on" : @"off", JPTStrictMode() ? @"on" : @"off"], @"jpt.diagnostics");
+    NSString *title = @[@"Version", @"Network Hooks", @"Plugin Cache", @"Last Reset"][index.row], *detail = nil;
+    if (index.row == 0) detail = [NSString stringWithFormat:@"%@ · %@ · Spotify %@", kJPTBuild, kJPTBuildID, [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"];
+    if (index.row == 1) detail = [NSString stringWithFormat:@"Core %@ · HttpClient %@", JPTDelegateHooked(@"SPTCoreURLSessionDataDelegate") ? @"installed" : @"unavailable", JPTDelegateHooked(@"Connectivity_HttpClientKit.HttpClientURLSession") ? @"installed" : @"unavailable"];
+    if (index.row == 2) detail = JPTStorageSummary();
+    if (index.row == 3) detail = JPTResetSummary();
+    return JPTCell(title, detail);
+}
+- (void)combineTitlesChanged:(UISwitch *)toggle {
+    JPTSetCombineTitles([NSUserDefaults standardUserDefaults], toggle.on);
+    [self suggestPlugin:NO]; [self.tableView reloadData];
+}
+- (void)combineCreditArtistsChanged:(UISwitch *)toggle {
+    JPTSetCombineCreditArtists([NSUserDefaults standardUserDefaults], toggle.on);
+    [self suggestPlugin:NO]; [self.tableView reloadData];
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)index {
+    [tableView deselectRowAtIndexPath:index animated:YES];
+    JPTRootSection kind = [self kindOf:index.section];
+    UIViewController *next = nil;
+    if (kind == JPTRootNames && index.row == 0) next = [[JPTLanguageListController alloc] initWithState:self.state];
+    if (kind == JPTRootAdvanced) next = [[JPTMatchingRulesController alloc] initWithState:self.state];
+    if (kind == JPTRootMaintenance) next = [[JPTClearCachesController alloc] initWithState:self.state];
+    if (kind == JPTRootAbout && index.row == 4) next = [[JPTDiagnosticsController alloc] initWithState:self.state];
+    if (next) [self.navigationController pushViewController:next animated:YES];
 }
 @end
 
@@ -735,7 +866,7 @@ static void JPTInsertManagementEntry(UIViewController *host) {
         UIButton *eevee = (UIButton *)existing;
         if (!eevee) { eevee = JPTSettingsRow(@"Eevee Settings", @"jpt.eevee", entry, @selector(openEevee)); [collection addSubview:eevee]; }
         entry.eeveeRow = eevee;
-        UIButton *titles = JPTSettingsRow(@"Original Titles", @"jpt.management", entry, @selector(open));
+        UIButton *titles = JPTSettingsRow(@"CJK Original Element", @"jpt.management", entry, @selector(open));
         [collection addSubview:titles]; entry.titleRow = titles;
         // Reserve only our additional rows, once per collection-view instance.
         CGFloat added = existing ? height : height * 2;

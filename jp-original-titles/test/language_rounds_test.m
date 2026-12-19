@@ -78,15 +78,12 @@ static void Reset(JPTLanguagePrefs *prefs) {
     JPTSetPrefs(prefs);
     gOriginalCache = [NSMutableDictionary dictionary]; gReverseOriginals = [NSMutableDictionary dictionary];
     @synchronized (JPTStorageLock()) { gArtistNames = [NSMutableDictionary dictionary]; gArtistChecked = [NSMutableSet set]; }
-    gJPTAnonymousToken = @"synthetic-anonymous"; gJPTAnonymousExpiry = NSDate.date.timeIntervalSince1970 + 3600;
     @synchronized (gLog) { [gLog removeAllObjects]; }
 }
 static void Artists(NSDictionary *contexts) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSURLRequest *owner = Owner();
-    JPTFetchArtistContexts(owner, NSData.data, contexts, ^(NSError *error) {
-        JPTFinishAnonymousQueries(owner, [NSSet setWithArray:contexts.allKeys], ^{ dispatch_semaphore_signal(done); });
-    });
+    JPTFetchArtistContexts(owner, NSData.data, contexts, ^(NSError *error) { dispatch_semaphore_signal(done); });
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) { printf("FAIL timeout\n"); exit(2); }
 }
 static NSArray *Requests(NSString *uri) {
@@ -141,6 +138,21 @@ int main(void) { @autoreleasepool {
     Reset(P(@[@"zh-Hans", @"ja", @"ko"], NO));
     Artists(@{iu: @(JPTTrackLanguageNone)});
     Check(!JPTArtistNamesSnapshot()[iu] && [Requests(iu) isEqualToArray:@[@"zh-Hans", @"ja", @"ko"]], @"untagged song: katakana and Hangul-only names are not taken");
+
+    // Artist name notes on: every language in one round, the name by the artist's order, notes in list order
+    JPTLanguagePrefs *notes = P(@[@"zh-Hans", @"ja"], NO); notes.bracket = YES;
+    Reset(notes);
+    Artists(@{ikimono: @(JPTTrackLanguageJa), sakana: @(JPTTrackLanguageJa), latin: @(JPTTrackLanguageNone), western: @(JPTTrackLanguageNone)});
+    names = JPTArtistNamesSnapshot();
+    Check([names[ikimono] isEqualToString:@"いきものがかり"] && [[NSSet setWithArray:Requests(ikimono)] isEqualToSet:[NSSet setWithArray:@[@"ja", @"zh-Hans"]]],
+          @"notes on: the ja song's artist is asked in every language at once and keeps the ja name");
+    Check([JPTBracketArtistName(ikimono, names[ikimono], nil) isEqualToString:@"いきものがかり（生物股長）"], @"notes on: the other acceptable name becomes the note");
+    Check([names[sakana] isEqualToString:@"魚韻"] && [JPTBracketArtistName(sakana, names[sakana], nil) isEqualToString:@"魚韻"],
+          @"notes on: a katakana-only ja name is neither the name nor a note");
+    Check([names[latin] isEqualToString:@"鈴木"] && !names[western] && [gArtistChecked containsObject:western], @"notes on: same names and checks as the rounds");
+    NSUInteger rounds = 0; @synchronized (gLog) { rounds = gLog.count; }
+    Check(rounds == 8, @"notes on: each artist once per language");
+    JPTSetPrefs(def);
 
     // Title query languages
     JPTSetPrefs(def);
