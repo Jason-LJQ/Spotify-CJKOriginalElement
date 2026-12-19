@@ -217,8 +217,15 @@ static void JPTSanitizeArtists(JPTTrackInfo *info, NSString *language) {
 static NSMutableDictionary<NSString *, NSArray<NSString *> *> *gAppleTitles;
 static NSMutableDictionary<NSString *, NSString *> *gAppleAlbums;
 
+// Apple appends " - Single" or " - EP" to album names; the delivered name drops that suffix.
+static NSString *JPTAppleAlbumDisplayName(NSString *name) {
+    for (NSString *suffix in @[@" - Single", @" - EP"])
+        if (name.length > suffix.length && [name hasSuffix:suffix]) return [name substringToIndex:name.length - suffix.length];
+    return name;
+}
 static void JPTRecordAppleTitle(NSString *uri, NSString *name, NSString *albumURI, NSString *albumName) {
     if (!uri.length || !name.length) return;
+    albumName = JPTAppleAlbumDisplayName(albumName);
     @synchronized (JPTLanguagePrefs.class) {
         if (!gAppleTitles) { gAppleTitles = [NSMutableDictionary dictionary]; gAppleAlbums = [NSMutableDictionary dictionary]; }
         gAppleTitles[uri] = @[name, albumName ?: @""];

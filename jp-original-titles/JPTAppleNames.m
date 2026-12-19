@@ -499,6 +499,7 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
                 JPTAppleSong *song = choice[0];
                 NSString *albumName = JPTAppleAlbumFor(song, info, album.upc, album.trackURIs.count,
                                                        album.originalTitle.length ? album.originalTitle : album.name);
+                albumName = JPTAppleAlbumDisplayName(albumName);
                 JPTRecordAppleTitle(uri, song.name, info.albumURI, albumName);
                 adoptedTitles++;
                 JPTLog(@"apple title %@: %@ -> %@ (%@, %@, %@) album %@", uri, info.name, song.name, choice[1], song.isrc,

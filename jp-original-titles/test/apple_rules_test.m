@@ -266,6 +266,10 @@ int main(void) { @autoreleasepool {
           @"album: a name starting with the Spotify base title is rejected");
     Check(!JPTAppleAlbumFor(S(@"恋", @"ja", 0, nil, @[@{@"name": @"Love Songs", @"upc": @"1", @"trackCount": @1}]), albumTrack, @"1", 0, @"X"),
           @"album: a name without CJK is rejected");
+    Check([JPTAppleAlbumDisplayName(@"恋 - Single") isEqualToString:@"恋"] && [JPTAppleAlbumDisplayName(@"ビュティホ - EP") isEqualToString:@"ビュティホ"]
+          && [JPTAppleAlbumDisplayName(@"恋 - Single Edition") isEqualToString:@"恋 - Single Edition"]
+          && [JPTAppleAlbumDisplayName(@"恋") isEqualToString:@"恋"],
+          @"album: only a trailing \" - Single\" or \" - EP\" is removed");
 
     // Artist pairing and names
     NSDictionary *pool = @{@"1": A(@"Beyoncé", @{@"ja": @"ビヨンセ"}, @[@"en"]), @"2": A(@"TUYU", @{@"ja": @"ツユ", @"zh-Hans": @"TUYU"}, @[@"ja", @"ja"]),
@@ -335,8 +339,8 @@ int main(void) { @autoreleasepool {
     NSData *withApple = JPTRewriteResponse(body, nil, @{}, [NSMutableDictionary dictionary], [NSMutableArray array]);
     NSDictionary *after = JPTCollectMetadata(withApple);
     Check([[after[trackURI] name] isEqualToString:@"ファンサ (feat. ハコニワリリィ) [Cover]"] && [[after[trackURI] originalTitle] isEqualToString:@"Fansa"]
-          && [[after[trackURI] albumName] isEqualToString:@"ファンサ - Single"], @"step d: full title and album name only; field 27 unchanged");
-    Check([[after[albumURI] name] isEqualToString:@"ファンサ - Single"] && [[after[albumURI] originalTitle] isEqualToString:@"Fansa"],
+          && [[after[trackURI] albumName] isEqualToString:@"ファンサ"], @"step d: full title and album name only; field 27 unchanged");
+    Check([[after[albumURI] name] isEqualToString:@"ファンサ"] && [[after[albumURI] originalTitle] isEqualToString:@"Fansa"],
           @"step d: album entity renamed on the same URI, base title unchanged");
     JPTLanguagePrefs *off = P(@[@"zh-Hans", @"ja"], NO); off.apple = NO; JPTSetPrefs(off);
     NSData *appleOff = JPTRewriteResponse(body, nil, @{}, [NSMutableDictionary dictionary], [NSMutableArray array]);
@@ -359,7 +363,7 @@ int main(void) { @autoreleasepool {
         while (JPTNext(&rr, &rf, &rok)) { if (rf.field == 2) name = JPTString(&rf); if (rf.field == 4) { pname = JPTSubString(&rf, 1); puri = JPTSubString(&rf, 2); } }
         BOOL same = [parentURI isEqualToString:albumURI];
         Check(overlay.appleAlbum && [name hasPrefix:@"ファンサ"] && [puri isEqualToString:parentURI]
-              && [pname isEqualToString:same ? @"ファンサ - Single" : @"Fansa"],
+              && [pname isEqualToString:same ? @"ファンサ" : @"Fansa"],
               same ? @"step d: IdentityTrait parent with the matched URI gets the Apple album name" : @"step d: another parent album keeps its name and URI");
     }
 

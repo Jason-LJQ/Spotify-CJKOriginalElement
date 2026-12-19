@@ -328,7 +328,7 @@ int main(void) { @autoreleasepool {
     Reset(^NSArray *(NSURLRequest *r) { return Catalogue(r); });
     NSDictionary *albumA = Album(@"spotify:album:aaaa", 0, 1, @"Fansa");
     elapsed = Run(albumA, 5);
-    Check(elapsed >= 0 && !gStepError && [JPTAppleAlbumName(@"spotify:album:aaaa") isEqualToString:@"ファンサ - Single"]
+    Check(elapsed >= 0 && !gStepError && [JPTAppleAlbumName(@"spotify:album:aaaa") isEqualToString:@"ファンサ"]
           && [[JPTAppleTitle(@"spotify:track:t0000") firstObject] isEqualToString:@"ファンサ0000"],
           @"album entity alone: Apple album name and its track title from the album's own tracks");
     BOOL nameRequests = NO;
@@ -364,7 +364,7 @@ int main(void) { @autoreleasepool {
     ReleaseHeld(gHandler);
     long timedOut = dispatch_semaphore_wait(albumReady, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
     dispatch_semaphore_wait(trackDone, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
-    Check(!timedOut && [JPTAppleAlbumName(@"spotify:album:dddd") isEqualToString:@"ファンサ - Single"], @"released when the track step ends, with the album name");
+    Check(!timedOut && [JPTAppleAlbumName(@"spotify:album:dddd") isEqualToString:@"ファンサ"], @"released when the track step ends, with the album name");
 
     // 14. Two responses for one album: one album job; the second sends nothing and waits for it
     Reset(^NSArray *(NSURLRequest *r) { return nil; });
@@ -383,7 +383,7 @@ int main(void) { @autoreleasepool {
     ReleaseHeld(gHandler);
     timedOut = dispatch_semaphore_wait(secondDone, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
     dispatch_semaphore_wait(firstDone, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
-    Check(!timedOut && [JPTAppleAlbumName(@"spotify:album:eeee") isEqualToString:@"ファンサ - Single"], @"the second response is released with the first one's album name");
+    Check(!timedOut && [JPTAppleAlbumName(@"spotify:album:eeee") isEqualToString:@"ファンサ"], @"the second response is released with the first one's album name");
 
     // 15. Limits: an album step that never answers ends at the album step limit (1.6x) with a failure; a wait never outlasts it
     Reset(^NSArray *(NSURLRequest *r) { return nil; });
@@ -443,7 +443,7 @@ int main(void) { @autoreleasepool {
     elapsed = Run(Album(@"spotify:album:hhhh", 600, 1, @"Fansa"), 3);
     songRequests = 0;
     for (NSURLRequest *r in gRequests) if ([r.URL.path hasSuffix:@"/songs"]) songRequests++;
-    Check(elapsed >= 0 && !gStepError && songRequests == 2 && [JPTAppleAlbumName(@"spotify:album:hhhh") isEqualToString:@"ファンサ - Single"],
+    Check(elapsed >= 0 && !gStepError && songRequests == 2 && [JPTAppleAlbumName(@"spotify:album:hhhh") isEqualToString:@"ファンサ"],
           @"album step: a 503 is retried once, then the album name is adopted without a failure");
     [failedOnce removeAllObjects];
     Reset(flaky);
