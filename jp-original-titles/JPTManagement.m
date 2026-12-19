@@ -13,8 +13,8 @@ static NSString *const kJPTLoggingKey = @"JPOriginalTitlesLoggingEnabled";
 static NSString *const kJPTResetRequestKey = @"JPOriginalTitlesResetRequest";
 static NSString *const kJPTLastResetKey = @"JPOriginalTitlesLastReset";
 static NSString *const kJPTMetadataPromptKey = @"JPOriginalTitlesMetadataPromptOffered";
-static NSString *const kJPTBuild = @"v8.0.1";
-static NSString *const kJPTBuildID = @"20261219-v801";
+static NSString *const kJPTBuild = @"v8.0.2";
+static NSString *const kJPTBuildID = @"20261219-v802";
 static const NSUInteger kJPTLogLimit = 1024 * 1024;
 static atomic_bool gJPTLogging;
 static atomic_bool gJPTStrict;
@@ -762,7 +762,7 @@ typedef NS_ENUM(NSInteger, JPTRootSection) { JPTRootBanner, JPTRootNames, JPTRoo
                                                      JPTCombineTitles(), YES, @"jpt.combineTitles", self, @selector(combineTitlesChanged:), nil);
             if (index.row == 1) return JPTSwitchCell(@"Show Previous Credits Artists", @"Renamed Credits artists show as Original｜Previous.",
                                                      JPTCombineCreditArtists(), YES, @"jpt.combineCreditArtists", self, @selector(combineCreditArtistsChanged:), nil);
-            return JPTSwitchCell(@"Artist Name Notes", @"Add another name in brackets, as in ツユ（TUYU）.", prefs.bracket, YES,
+            return JPTSwitchCell(@"Artist Name Notes", @"Add another name in brackets, as in ツユ (TUYU).", prefs.bracket, YES,
                                  @"jpt.names.bracket", self, @selector(nameSettingChanged:), kJPTBracketNamesKey);
         case JPTRootAdvanced: {
             NSMutableArray *on = [NSMutableArray array];

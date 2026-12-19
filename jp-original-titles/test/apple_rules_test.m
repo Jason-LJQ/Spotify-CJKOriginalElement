@@ -308,14 +308,24 @@ int main(void) { @autoreleasepool {
     // Bracket display
     JPTLanguagePrefs *bracket = P(@[@"zh-Hans", @"ja"], NO); bracket.bracket = YES; JPTSetPrefs(bracket);
     JPTRecordArtistAlternates(@"spotify:artist:k", @[@"鹿江罗奈", @"カノエラナ"]);
-    Check([JPTBracketArtistName(@"spotify:artist:k", @"カノエラナ", @"KanoeRana") isEqualToString:@"カノエラナ（鹿江罗奈）"], @"bracket: other CJK name first");
+    Check([JPTBracketArtistName(@"spotify:artist:k", @"カノエラナ", @"KanoeRana") isEqualToString:@"カノエラナ (鹿江罗奈)"], @"bracket: other CJK name first");
     NSString *once = JPTBracketArtistName(@"spotify:artist:k", @"カノエラナ", @"KanoeRana");
     Check([JPTBracketArtistName(@"spotify:artist:k", once, @"KanoeRana") isEqualToString:once], @"bracket: applying twice gives the same name");
-    Check([JPTBracketArtistName(@"spotify:artist:t", @"ツユ", @"TUYU") isEqualToString:@"ツユ（TUYU）"], @"bracket: Latin name when no other CJK name and no Han");
+    Check([JPTBracketArtistName(@"spotify:artist:t", @"ツユ", @"TUYU") isEqualToString:@"ツユ (TUYU)"], @"bracket: Latin name when no other CJK name and no Han");
     Check([JPTBracketArtistName(@"spotify:artist:m", @"米津玄師", @"Kenshi Yonezu") isEqualToString:@"米津玄師"], @"bracket: no Latin name after Han");
     JPTRecordArtistAlternates(@"spotify:artist:y", @[@"米津玄师"]);
     Check([JPTBracketArtistName(@"spotify:artist:y", @"米津玄師", @"Kenshi Yonezu") isEqualToString:@"米津玄師"], @"bracket: Simplified and Traditional count as the same");
     Check([JPTBracketArtistName(@"spotify:artist:e", @"えなこ", @"えなこ") isEqualToString:@"えなこ"], @"bracket: nothing when the shown name is the same");
+    NSString *native = @"福賀くるみ（CV：鈴木愛奈）";
+    Check([JPTBracketArtistName(@"spotify:artist:cv", native, @"Kurumi") isEqual:native], @"bracket: preserve fullwidth voice credit");
+    Check([JPTBracketArtistName(@"spotify:artist:t", @"ツユ（TUYU）", @"TUYU") isEqual:@"ツユ（TUYU）"], @"bracket: do not rewrite or duplicate a matching fullwidth suffix");
+    Check([JPTBracketArtistName(@"spotify:artist:t", @"ツユ (TUYU)", @"TUYU") isEqual:@"ツユ (TUYU)"], @"bracket: Latin note is idempotent");
+    Check([JPTBracketArtistName(@"spotify:artist:n", @"かな（live）", @"Kana") isEqual:@"かな（live） (Kana)"], @"bracket: append after native fullwidth parentheses");
+    Check([JPTBracketArtistName(@"spotify:artist:n", @"かな (live)", @"Kana (P)") isEqual:@"かな (live) (Kana (P))"], @"bracket: preserve parentheses in both names");
+    Check([JPTBracketArtistName(@"spotify:artist:n", @"かな(live)", @"Kana") isEqual:@"かな(live) (Kana)"], @"bracket: keep unspaced native parentheses");
+    Check([JPTBracketArtistName(@"spotify:artist:n", @"歌手 (Singer)", @"Singer") isEqual:@"歌手 (Singer)"], @"bracket: preserve a native matching Latin suffix after Han");
+    Check([JPTBracketArtistName(@"spotify:artist:k", @"カノエラナ (KanoeRana)", @"KanoeRana") isEqual:@"カノエラナ (鹿江罗奈)"],
+          @"bracket: a newly available CJK alternate still takes precedence");
     JPTSetPrefs(def);
     Check([JPTBracketArtistName(@"spotify:artist:t", @"ツユ", @"TUYU") isEqualToString:@"ツユ"], @"bracket: off by default");
 

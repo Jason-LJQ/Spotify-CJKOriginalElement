@@ -6,7 +6,7 @@ This repository contains prebuilt dylibs and installation instructions.
 
 | Version               | Download | Features |
 |-----------------------| --- | --- |
-| v8.x, current release | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v8.0.0/JPOriginalTitles.dylib) | Apple Music names for tracks, albums and artists, a language list for name lookups, and a reorganized management page |
+| v8.0.2, current release | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v8.0.2/JPOriginalTitles.dylib) | Apple Music names for tracks, albums and artists, a language list for name lookups, and a reorganized management page |
 | v7.2                  | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v7.2/JPOriginalTitles.dylib) | Original names, original metadata and artist names in Credits, SQLite storage and optional metadata refresh on upgrade |
 | v6.3.3                | JPOriginalTitles.dylib] | Original names, artist links, search, associated-album matching and maintenance controls |
 | v5                    | JPOriginalTitles.dylib | Original names in playlists, album pages, the player bar and queue |
@@ -41,7 +41,7 @@ Completed lookups without an unambiguous original name keep the available client
 
 ## Compatibility
 
-The current release (v8.0.0) has been tested with:
+The v8.x series has been tested with:
 
 | Spotify for iOS | EeveeSpotify | iOS |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ The English management page has five sections. When a setting change needs clear
 - **Display**
   - **Show Previous Titles** (on by default): changed songs show as Original｜Previous.
   - **Show Previous Credits Artists** (on by default): renamed Credits artists show as Original｜Previous. Affects only Credits.
-  - **Artist Name Notes** (off by default): add another name in brackets after an artist name, such as ツユ（TUYU）. Artists are then looked up in every language in use at once.
+  - **Artist Name Notes** (off by default): add another name in brackets after an artist name, such as ツユ (TUYU). Artists are then looked up in every language in use at once.
 - **Advanced → Matching Rules**
   - **Follow List Order** (off by default): always use the list order, even for songs tagged with another listed language.
   - **Songs Tagged in Other Languages** (on by default; shown only with a Chinese item, needs Apple Music): songs tagged English or another unlisted language accept only Chinese-storefront names containing Han characters from artists with Chinese, Japanese or Korean songs.

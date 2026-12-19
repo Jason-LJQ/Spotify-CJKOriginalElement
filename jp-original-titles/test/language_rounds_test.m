@@ -146,7 +146,7 @@ int main(void) { @autoreleasepool {
     names = JPTArtistNamesSnapshot();
     Check([names[ikimono] isEqualToString:@"いきものがかり"] && [[NSSet setWithArray:Requests(ikimono)] isEqualToSet:[NSSet setWithArray:@[@"ja", @"zh-Hans"]]],
           @"notes on: the ja song's artist is asked in every language at once and keeps the ja name");
-    Check([JPTBracketArtistName(ikimono, names[ikimono], nil) isEqualToString:@"いきものがかり（生物股長）"], @"notes on: the other acceptable name becomes the note");
+    Check([JPTBracketArtistName(ikimono, names[ikimono], nil) isEqualToString:@"いきものがかり (生物股長)"], @"notes on: the other acceptable name becomes the note");
     Check([names[sakana] isEqualToString:@"魚韻"] && [JPTBracketArtistName(sakana, names[sakana], nil) isEqualToString:@"魚韻"],
           @"notes on: a katakana-only ja name is neither the name nor a note");
     Check([names[latin] isEqualToString:@"鈴木"] && !names[western] && [gArtistChecked containsObject:western], @"notes on: same names and checks as the rounds");

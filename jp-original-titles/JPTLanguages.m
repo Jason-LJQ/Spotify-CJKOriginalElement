@@ -284,8 +284,8 @@ static void JPTRecordLatinArtist(NSString *uri, NSString *name) {
     }
 }
 
-// name（other CJK name）, or name（Spotify's Latin name） when no other CJK name exists and name has no Han.
-// An annotation this function wrote before is removed first, so applying it again gives the same result.
+// Prefer another CJK name, then Spotify's Latin name when the main name has no Han.
+// A matching suffix can also be native or cached. Never reformat it or append it twice.
 static NSString *JPTBracketArtistName(NSString *uri, NSString *name, NSString *latin) {
     if (!JPTPrefs().bracket || !JPTHasCJK(name)) return name;
     NSArray<NSString *> *alternates; NSString *known;
@@ -293,13 +293,20 @@ static NSString *JPTBracketArtistName(NSString *uri, NSString *name, NSString *l
     if (!latin.length || JPTHasCJK(latin)) latin = known;
     NSString *base = name;
     for (NSString *suffix in [alternates arrayByAddingObject:latin ?: @""]) {
-        NSString *tail = [NSString stringWithFormat:@"（%@）", suffix];
-        if (suffix.length && base.length > tail.length && [base hasSuffix:tail]) { base = [base substringToIndex:base.length - tail.length]; break; }
+        if (!suffix.length) continue;
+        NSString *tail = [NSString stringWithFormat:@" (%@)", suffix];
+        if ([name hasSuffix:tail] && name.length > tail.length) {
+            NSString *prefix = [name substringToIndex:name.length - tail.length];
+            if ([alternates containsObject:prefix] && ![alternates containsObject:name]) base = prefix;
+            else return name;
+            break;
+        }
+        if ([name hasSuffix:[NSString stringWithFormat:@"（%@）", suffix]]) return name;
     }
     NSString *note = nil, *folded = JPTFoldName(base);
     for (NSString *alternate in alternates) if (![JPTFoldName(alternate) isEqualToString:folded]) { note = alternate; break; }
     if (!note && !JPTHasHan(base) && latin.length && ![JPTFoldName(latin) isEqualToString:folded]) note = latin;
-    return note ? [NSString stringWithFormat:@"%@（%@）", base, note] : base;
+    return note ? [NSString stringWithFormat:@"%@ (%@)", base, note] : name;
 }
 
 // Name shown for an artist URI from the stored table: tagged-song names win, then the bracket rule.
