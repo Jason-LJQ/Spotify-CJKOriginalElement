@@ -524,13 +524,22 @@ static NSDictionary<NSString *, JPTTrackInfo *> *JPTCollectMetadata(NSData *body
     return JPTCollectMetadataMode(body, YES);
 }
 
+// Punctuation, length marks and voicing marks alone do not establish a Japanese name.
+static BOOL JPTIsHiraganaLetter(unichar c) {
+    return (c >= 0x3041 && c <= 0x3096) || c == 0x309F;
+}
+static BOOL JPTIsKatakanaLetter(unichar c) {
+    return (c >= 0x30A1 && c <= 0x30FA) || c == 0x30FF || (c >= 0x31F0 && c <= 0x31FF)
+        || (c >= 0xFF66 && c <= 0xFF9D && c != 0xFF70);
+}
+
 // Kana, CJK ideographs and Hangul; romanized releases contain none of these
 static BOOL JPTHasCJK(NSString *s) {
     for (NSUInteger i = 0; i < s.length; i++) {
         unichar c = [s characterAtIndex:i];
-        if ((c >= 0x1100 && c <= 0x11FF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3130 && c <= 0x318F)
-            || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
-            || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF66 && c <= 0xFF9F)) {
+        if ((c >= 0x1100 && c <= 0x11FF) || JPTIsHiraganaLetter(c) || JPTIsKatakanaLetter(c) || (c >= 0x3130 && c <= 0x318F)
+            || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+            || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF)) {
             return YES;
         }
     }
@@ -642,7 +651,7 @@ static JPTTrackInfo *JPTAdoptOriginal(JPTTrackInfo *own, JPTTrackInfo *original)
 static BOOL JPTJapaneseNameCandidate(NSString *name) {
     for (NSUInteger i = 0; i < name.length; i++) {
         unichar c = [name characterAtIndex:i];
-        if ((c >= 0x3040 && c <= 0x309F) || (c >= 0x3400 && c <= 0x4DBF)
+        if (JPTIsHiraganaLetter(c) || (c >= 0x3400 && c <= 0x4DBF)
             || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)) return YES;
     }
     return NO;

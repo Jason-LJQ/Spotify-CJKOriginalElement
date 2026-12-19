@@ -76,6 +76,20 @@ static NSData *Response(NSArray<NSData *> *arrays) {
 static NSData *JSON(id object) { return [NSJSONSerialization dataWithJSONObject:object options:0 error:nil]; }
 
 int main(void) { @autoreleasepool {
+    NSString *symbols = @"$・¥・€ - Death Hardcore Remix";
+    NSString *english = [@"Special Ending Theme " stringByAppendingString:symbols];
+    NSString *japanese = [@"特殊エンディングテーマ " stringByAppendingString:symbols];
+    Check(!JPTHasCJK(symbols) && !JPTHasKatakana(symbols), @"middle dots do not count as kana");
+    Check(!JPTHasCJK(@"A･B") && !JPTHasKatakana(@"A･B"), @"halfwidth middle dot");
+    Check(!JPTHasCJK(@"゠ーｰﾞﾟ゛゜\u3099\u309A") && !JPTHasHiragana(@"゛゜\u3099\u309A")
+          && !JPTHasKatakana(@"゠ーｰﾞﾟ"), @"standalone kana marks do not identify a script");
+    Check(JPTHasCJK(@"カ・ナ") && JPTHasCJK(@"ｶﾞｰ") && JPTHasCJK(@"か\u3099") && JPTHasCJK(@"ㇰ")
+          && JPTHasCJK(@"歌") && JPTHasCJK(@"한"), @"letters still count with or without marks");
+    Check(JPTUpgradesName(english, japanese) && !JPTUpgradesName(japanese, english), @"one-way album upgrade with shared punctuation");
+    JPTAlbumInfo *intl = [JPTAlbumInfo new], *jp = [JPTAlbumInfo new];
+    intl.name = english; intl.canonicalURI = @"spotify:album:jp"; jp.name = japanese;
+    Check(JPTPreferredAlbum(@"spotify:album:intl", @{@"spotify:album:intl": intl, intl.canonicalURI: jp}) == jp,
+          @"linked Japanese album wins over Latin title with middle dots");
     // Language list storage
     NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:@"jpt.apple.rules.test"];
     [defaults removePersistentDomainForName:@"jpt.apple.rules.test"];

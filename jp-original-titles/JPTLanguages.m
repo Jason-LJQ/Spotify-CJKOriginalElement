@@ -77,13 +77,13 @@ static BOOL JPTHasHan(NSString *s) {
     return NO;
 }
 static BOOL JPTHasHiragana(NSString *s) {
-    for (NSUInteger i = 0; i < s.length; i++) { unichar c = [s characterAtIndex:i]; if (c >= 0x3040 && c <= 0x309F) return YES; }
+    for (NSUInteger i = 0; i < s.length; i++) { unichar c = [s characterAtIndex:i]; if (JPTIsHiraganaLetter(c)) return YES; }
     return NO;
 }
 static BOOL JPTHasKatakana(NSString *s) {
     for (NSUInteger i = 0; i < s.length; i++) {
         unichar c = [s characterAtIndex:i];
-        if ((c >= 0x30A0 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0xFF66 && c <= 0xFF9F)) return YES;
+        if (JPTIsKatakanaLetter(c)) return YES;
     }
     return NO;
 }
