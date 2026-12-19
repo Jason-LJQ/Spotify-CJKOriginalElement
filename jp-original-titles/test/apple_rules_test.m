@@ -231,9 +231,27 @@ int main(void) { @autoreleasepool {
     Check(![JPTAppleChooseArtistName(@[@"m"], split, def)[1] containsObject:@"メイ"],
           @"artist: a katakana name still needs a Japanese artist (half of the songs in ja)");
 
+    NSDictionary *jaSinger = @{@"js": A(@"Singer", @{@"ja": @"歌手"}, @[@"ja", @"ja"])};
     Check([JPTAppleChooseTitle(T(@"X", @[@"und"], 200000), @[@"zh-Hans", @"ja"],
-          @{@"zh-Hans": @[S(@"X Remix", @"en", 200000, nil, nil)], @"ja": @[S(@"恋", @"ja", 200000, nil, nil)]}, @{}, nil, def)[1] isEqualToString:@"ja"],
+          @{@"zh-Hans": @[S(@"X Remix", @"en", 200000, @[@"js"], nil)], @"ja": @[S(@"恋", @"ja", 200000, @[@"js"], nil)]}, jaSinger, nil, def)[1] isEqualToString:@"ja"],
           @"stores: the first storefront with a qualified candidate wins");
+
+    // Untagged tracks (und, zxx, missing) need a CJK artist like foreign-labelled ones: classical recordings stay
+    NSDictionary *orchestra = @{@"bpo": A(@"Berliner Philharmoniker", @{@"ja": @"ベルリン・フィルハーモニー管弦楽団"}, @[@"zxx", @"de-DE", @"zxx"]),
+                                @"hvk": A(@"Herbert von Karajan", @{@"ja": @"ヘルベルト・フォン・カラヤン"}, @[@"zxx", @"zxx"])};
+    NSDictionary *classical = @{@"ja": @[S(@"交響曲 第5番 ハ短調 作品67 《運命》: 第1楽章: Allegro con brio", @"zxx", 200000, @[@"bpo", @"hvk"], nil)]};
+    BOOL classicalStays = YES;
+    for (NSArray *languages in @[@[@"und"], @[@"zxx"], @[]])
+        classicalStays = classicalStays && !JPTAppleChooseTitle(T(@"Symphony No. 5", languages, 200000), @[@"ja"], classical, orchestra, nil, def);
+    Check(classicalStays, @"untagged: und, zxx or missing with only non-CJK artists keeps the Spotify title");
+    Check(!JPTAppleChooseTitle(T(@"Symphony No. 5", @[@"zxx"], 200000), @[@"ja"], classical, @{}, nil, def),
+          @"untagged: artists without top songs are not CJK artists");
+    NSDictionary *mixedOrchestra = [orchestra mutableCopy]; ((NSMutableDictionary *)mixedOrchestra)[@"js"] = jaSinger[@"js"];
+    NSDictionary *withSinger = @{@"ja": @[S(@"運命", @"zxx", 200000, @[@"bpo", @"js"], nil)]};
+    Check([[JPTAppleChooseTitle(T(@"Fate", @[@"zxx"], 200000), @[@"ja"], withSinger, mixedOrchestra, nil, def)[0] name] isEqualToString:@"運命"],
+          @"untagged: one artist singing ja is enough");
+    Check([[JPTAppleChooseTitle(T(@"Fate", @[@"ja"], 200000), @[@"ja"], classical, orchestra, nil, def)[0] name] hasPrefix:@"交響曲"],
+          @"tagged ja: no artist check");
 
     // Album names
     JPTAppleSong *withAlbums = S(@"恋", @"ja", 0, nil, @[@{@"name": @"恋の歌", @"upc": @"4988", @"trackCount": @12},

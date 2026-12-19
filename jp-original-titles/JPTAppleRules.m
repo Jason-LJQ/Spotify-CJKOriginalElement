@@ -200,7 +200,7 @@ static JPTAppleSong *JPTApplePick(NSArray<JPTAppleSong *> *candidates, NSString 
     return best;
 }
 
-// Whether any artist of the song sings ja, zh, yue or ko songs (foreign-labelled tracks).
+// Whether any artist of the song sings ja, zh, yue or ko songs (foreign-labelled and untagged tracks).
 static BOOL JPTAppleCJKArtist(JPTAppleSong *song, NSDictionary<NSString *, JPTAppleArtist *> *artists) {
     for (NSString *identifier in song.artistIDs) for (NSString *locale in artists[identifier].topLocales) {
         NSString *language = JPTAppleLanguage(locale);
@@ -229,7 +229,10 @@ static NSString *JPTAppleAlbumFor(JPTAppleSong *song, JPTTrackInfo *info, NSStri
 // Returns @[song, list item] or nil.
 static NSArray *JPTAppleChooseTitle(JPTTrackInfo *info, NSArray<NSString *> *stores, NSDictionary<NSString *, NSArray<JPTAppleSong *> *> *songsByStore,
                                     NSDictionary<NSString *, JPTAppleArtist *> *artists, NSString *upc, JPTLanguagePrefs *prefs) {
-    BOOL foreign = JPTTrackLanguageOf(info.performanceLanguages) == JPTTrackLanguageForeign;
+    JPTTrackLanguage language = JPTTrackLanguageOf(info.performanceLanguages);
+    BOOL foreign = language == JPTTrackLanguageForeign;
+    // Untagged tracks (und, zxx or missing) also need a CJK artist, so instrumental and classical recordings stay
+    BOOL checkArtist = foreign || language == JPTTrackLanguageNone;
     for (NSString *store in stores) {
         NSArray *candidates = JPTAppleTitleCandidates(songsByStore[store], info, artists, prefs);
         // Foreign-labelled tracks take Han names only; the artist check applies to the song picked
@@ -237,7 +240,7 @@ static NSArray *JPTAppleChooseTitle(JPTTrackInfo *info, NSArray<NSString *> *sto
             return JPTHasHan(song.name); }]];
         if (!candidates.count) continue;
         JPTAppleSong *song = JPTApplePick(candidates, upc);
-        if (foreign && !JPTAppleCJKArtist(song, artists)) continue;
+        if (checkArtist && !JPTAppleCJKArtist(song, artists)) continue;
         return @[song, store];
     }
     return nil;
