@@ -2376,8 +2376,11 @@ static void JPTHookDelegate(NSString *name) {
         void (^resolveArtists)(NSError *) = ^(NSError *error) {
             NSDictionary *contexts = JPTResolutionArtistContexts(originals(), state.traitTracks, state.artistURIs);
             JPTFetchArtistContexts(template, state.body, contexts, ^(NSError *artistError) {
-                // Step d runs last; its failure blocks the response only in strict mode
-                JPTAppleStep(state.traitTracks, tracks, ^(NSError *appleError) { onQueue(artistError ?: appleError); });
+                // Step d runs last; its failure blocks the response only in strict mode. Album entities then wait
+                // for Apple work already running for the same album (bounded by the step limit).
+                JPTAppleStep(state.traitTracks, tracks, ^(NSError *appleError) {
+                    JPTAppleAwaitAlbums(state.traitTracks, ^{ onQueue(artistError ?: appleError); });
+                });
             });
         };
         void (^resolveAlbums)(NSError *) = ^(NSError *error) {

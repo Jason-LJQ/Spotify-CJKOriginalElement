@@ -4,10 +4,12 @@
 
 static NSString *const kJPTAppleTokenKey = @"JPOriginalTitlesAppleToken";
 #ifdef JPT_APPLE_TEST_LIMIT
-static const double kJPTAppleStepLimit = JPT_APPLE_TEST_LIMIT;
+#define JPT_APPLE_LIMIT JPT_APPLE_TEST_LIMIT
 #else
-static const double kJPTAppleStepLimit = 5;
+#define JPT_APPLE_LIMIT 5
 #endif
+// Steps that look up album entities (a cold Apple start can take most of 5 s) get 8 s.
+static const double kJPTAppleStepLimit = JPT_APPLE_LIMIT, kJPTAppleAlbumStepLimit = JPT_APPLE_LIMIT * 1.6;
 #ifdef JPT_APPLE_TEST_TIMEOUT
 static const double kJPTAppleRequestTimeout = JPT_APPLE_TEST_TIMEOUT;
 #else
@@ -38,17 +40,21 @@ static void JPTClearAppleCache(void) {
 @interface JPTAppleRun : NSObject
 @property (atomic) BOOL stopped, finished, failed;
 @property (atomic) NSUInteger requests;
+@property (atomic) BOOL album;               // the step looks up album entities
+@property (atomic, strong) NSDate *deadline;
 @end
 @implementation JPTAppleRun
 @end
 
-// amp-api requests time out after 3 s; the token download (a multi-megabyte script) gets 20 s.
-static NSURLSession *JPTAppleSessionFor(BOOL token) {
-    static NSURLSession *sessions[2];
+enum { JPTAppleSessionAPI, JPTAppleSessionToken, JPTAppleSessionAlbum };
+// amp-api requests time out after 3 s; the token download (a multi-megabyte script) gets 20 s; album steps' requests
+// may use the rest of the step (each request sets its own timeout).
+static NSURLSession *JPTAppleSessionFor(int kind) {
+    static NSURLSession *sessions[3];
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ for (int i = 0; i < 2; i++) {
+    dispatch_once(&once, ^{ for (int i = 0; i < 3; i++) {
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        double timeout = i ? 20 : kJPTAppleRequestTimeout;
+        double timeout = i == JPTAppleSessionToken ? 20 : i == JPTAppleSessionAlbum ? kJPTAppleAlbumStepLimit : kJPTAppleRequestTimeout;
         config.timeoutIntervalForRequest = timeout; config.timeoutIntervalForResource = timeout;
         config.HTTPCookieStorage = nil; config.URLCredentialStorage = nil; config.URLCache = nil; config.HTTPShouldSetCookies = NO;
         config.HTTPMaximumConnectionsPerHost = kJPTAppleConcurrency;
@@ -57,7 +63,7 @@ static NSURLSession *JPTAppleSessionFor(BOOL token) {
 #endif
         sessions[i] = [NSURLSession sessionWithConfiguration:config];
     } });
-    return sessions[token ? 1 : 0];
+    return sessions[kind];
 }
 static NSOperationQueue *JPTAppleQueue(void) {
     static NSOperationQueue *queue;
@@ -67,10 +73,10 @@ static NSOperationQueue *JPTAppleQueue(void) {
 }
 
 // Synchronous fetch used on the Apple queue; returns the body of any HTTP response.
-static NSData *JPTAppleFetchWith(NSURLRequest *request, NSInteger *status, BOOL token) {
+static NSData *JPTAppleFetchWith(NSURLRequest *request, NSInteger *status, int kind) {
     __block NSData *body = nil; __block NSInteger code = 0;
     dispatch_semaphore_t finished = dispatch_semaphore_create(0);
-    [[JPTAppleSessionFor(token) dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    [[JPTAppleSessionFor(kind) dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         code = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         if (!error) body = data;
         dispatch_semaphore_signal(finished);
@@ -79,7 +85,7 @@ static NSData *JPTAppleFetchWith(NSURLRequest *request, NSInteger *status, BOOL 
     if (status) *status = code;
     return body;
 }
-static NSData *JPTAppleFetch(NSURLRequest *request, NSInteger *status) { return JPTAppleFetchWith(request, status, NO); }
+static NSData *JPTAppleFetch(NSURLRequest *request, NSInteger *status) { return JPTAppleFetchWith(request, status, JPTAppleSessionAPI); }
 
 #pragma mark - Token
 
@@ -102,7 +108,7 @@ static NSString *JPTAppleDownloadToken(void) {
     NSMutableURLRequest *page = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://music.apple.com/404"]];
     page.HTTPShouldHandleCookies = NO;
     NSInteger status = 0;
-    NSData *html = JPTAppleFetchWith(page, &status, YES);   // the 404 page answers with HTTP 404 and names the script
+    NSData *html = JPTAppleFetchWith(page, &status, JPTAppleSessionToken);   // the 404 page answers with HTTP 404 and names the script
     NSString *text = html ? [[NSString alloc] initWithData:html encoding:NSUTF8StringEncoding] : nil;
     NSRegularExpression *scriptPattern = [NSRegularExpression regularExpressionWithPattern:@"/assets/index~[^\"']*\\.js" options:0 error:nil];
     NSTextCheckingResult *script = text ? [scriptPattern firstMatchInString:text options:0 range:NSMakeRange(0, text.length)] : nil;
@@ -110,7 +116,7 @@ static NSString *JPTAppleDownloadToken(void) {
     NSURL *url = [NSURL URLWithString:[@"https://music.apple.com" stringByAppendingString:[text substringWithRange:script.range]]];
     NSMutableURLRequest *request = url ? [NSMutableURLRequest requestWithURL:url] : nil;
     request.HTTPShouldHandleCookies = NO;
-    NSData *js = request ? JPTAppleFetchWith(request, &status, YES) : nil;
+    NSData *js = request ? JPTAppleFetchWith(request, &status, JPTAppleSessionToken) : nil;
     if (status != 200) js = nil;
     NSString *source = js ? [[NSString alloc] initWithData:js encoding:NSUTF8StringEncoding] : nil;
     NSRegularExpression *jwt = [NSRegularExpression regularExpressionWithPattern:@"eyJ[A-Za-z0-9_-]{20,}\\.[A-Za-z0-9_-]{20,}\\.[A-Za-z0-9_-]{20,}" options:0 error:nil];
@@ -159,13 +165,14 @@ static NSString *JPTAppleToken(NSString *rejected) {
 #pragma mark - Requests
 
 // amp-api GET; 401 renews the token once; 403 or 429 stops the rest of this response's Apple requests.
-// 404 is a completed answer; any other failure marks the run failed (strict mode blocks on it).
+// 404 is a completed answer; any other failure marks the run failed (strict mode blocks on it). In album steps a
+// request may use the rest of the step, and one transport failure or server error is retried while time is left.
 static void JPTAppleGet(JPTAppleRun *run, NSString *path, void (^done)(NSData *)) {
     [JPTAppleQueue() addOperationWithBlock:^{
         if (run.stopped || run.finished) { done(nil); return; }
         NSData *body = nil;
         NSString *rejected = nil;
-        BOOL failed = YES;
+        BOOL failed = YES, retried = NO;
         for (int attempt = 0; attempt < 2 && !run.stopped && !run.finished; attempt++) {
             NSString *token = JPTAppleToken(rejected);
             if (!token) { JPTLog(@"apple token unavailable"); break; }
@@ -176,10 +183,20 @@ static void JPTAppleGet(JPTAppleRun *run, NSString *path, void (^done)(NSData *)
             [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
             NSInteger status = 0;
             run.requests++;
-            body = JPTAppleFetch(request, &status);
+            if (run.album) {
+                request.timeoutInterval = MAX(run.deadline.timeIntervalSinceNow, 0.1);
+                body = JPTAppleFetchWith(request, &status, JPTAppleSessionAlbum);
+            } else {
+                body = JPTAppleFetch(request, &status);
+            }
             if (status != 200) body = nil;
             if (status == 200 || status == 404) { failed = NO; break; }
             if (status == 403 || status == 429) { run.stopped = YES; JPTLog(@"apple HTTP %ld: stop", (long)status); break; }
+            if (run.album && !retried && (status == 0 || status >= 500) && run.deadline.timeIntervalSinceNow > 0.5) {
+                retried = YES; attempt--;
+                JPTLog(@"apple request failed HTTP %ld: retry", (long)status);
+                continue;
+            }
             if (status != 401) { JPTLog(@"apple request failed HTTP %ld", (long)status); break; }
             rejected = token;
         }
@@ -245,6 +262,113 @@ static NSArray<JPTAppleSong *> *JPTAppleCachedSongs(NSString *item, NSString *is
     @synchronized (JPTAppleLock()) { return gAppleSongs[[NSString stringWithFormat:@"%@|%@", item, isrc.uppercaseString]]; }
 }
 
+#pragma mark - Album work
+
+// Apple work in flight per album URI. A step registers the albums it may name and releases them when it ends; album
+// responses wait only for registered work, never for requests that have not started, and the wait is a callback.
+@interface JPTAppleAlbumWork : NSObject
+@property (nonatomic) NSUInteger pending, albumJobs;
+@property (nonatomic, strong) NSMutableArray<dispatch_block_t> *waiters;
+@end
+@implementation JPTAppleAlbumWork
+@end
+static NSMutableDictionary<NSString *, JPTAppleAlbumWork *> *gAppleAlbumWork;
+static NSObject *JPTAppleAlbumWorkLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; gAppleAlbumWork = [NSMutableDictionary dictionary]; });
+    return lock;
+}
+static JPTAppleAlbumWork *JPTAppleAlbumWorkFor(NSString *album) {
+    JPTAppleAlbumWork *work = gAppleAlbumWork[album];
+    if (!work) { work = [JPTAppleAlbumWork new]; work.waiters = [NSMutableArray array]; gAppleAlbumWork[album] = work; }
+    return work;
+}
+// Claims album jobs (one per album at a time) and registers pending work; returns the albums claimed.
+static NSSet<NSString *> *JPTAppleBeginAlbums(NSSet<NSString *> *jobs, NSSet<NSString *> *pending) {
+    NSMutableSet *claimed = [NSMutableSet set];
+    @synchronized (JPTAppleAlbumWorkLock()) {
+        for (NSString *album in jobs) {
+            JPTAppleAlbumWork *work = JPTAppleAlbumWorkFor(album);
+            if (work.albumJobs) continue;
+            work.albumJobs++; work.pending++; [claimed addObject:album];
+        }
+        for (NSString *album in pending) JPTAppleAlbumWorkFor(album).pending++;
+    }
+    return claimed;
+}
+static void JPTAppleEndAlbums(NSSet<NSString *> *jobs, NSSet<NSString *> *pending) {
+    NSMutableArray<dispatch_block_t> *ready = [NSMutableArray array];
+    @synchronized (JPTAppleAlbumWorkLock()) {
+        NSMutableArray *all = [jobs.allObjects mutableCopy]; [all addObjectsFromArray:pending.allObjects];
+        for (NSString *album in all) {
+            JPTAppleAlbumWork *work = gAppleAlbumWork[album];
+            if (!work.pending) continue;
+            work.pending--;
+            if ([jobs containsObject:album] && work.albumJobs) work.albumJobs--;
+            if (work.pending) continue;
+            [ready addObjectsFromArray:work.waiters];
+            [gAppleAlbumWork removeObjectForKey:album];
+        }
+    }
+    // Waiters run outside the lock
+    for (dispatch_block_t waiter in ready) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), waiter);
+}
+static BOOL JPTAppleAlbumClaimed(NSString *album) {
+    @synchronized (JPTAppleAlbumWorkLock()) { return gAppleAlbumWork[album].albumJobs > 0; }
+}
+
+// Calls ready once the Apple work registered for these albums has ended, or at the album step limit; at once when there is none.
+static void JPTAppleAwaitAlbums(NSSet<NSString *> *uris, void (^ready)(void)) {
+    NSMutableArray *open = [NSMutableArray array];
+    for (NSString *uri in uris) if ([uri hasPrefix:@"spotify:album:"] && !JPTAppleAlbumName(uri)) [open addObject:uri];
+    NSObject *gate = [NSObject new];
+    __block NSUInteger remaining = 0; __block BOOL fired = NO;
+    void (^fire)(void) = ^{ @synchronized (gate) { if (fired) return; fired = YES; } ready(); };
+    dispatch_block_t arrived = ^{ BOOL last; @synchronized (gate) { last = remaining && --remaining == 0; } if (last) fire(); };
+    @synchronized (JPTAppleAlbumWorkLock()) {
+        for (NSString *album in open) {
+            JPTAppleAlbumWork *work = gAppleAlbumWork[album];
+            if (!work.pending) continue;
+            @synchronized (gate) { remaining++; }
+            [work.waiters addObject:arrived];
+        }
+    }
+    BOOL none; @synchronized (gate) { none = remaining == 0; }
+    if (none) { fire(); return; }
+    JPTLog(@"album responses wait for Apple work on %lu albums", (unsigned long)remaining);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kJPTAppleAlbumStepLimit * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), fire);
+}
+
+static const NSUInteger kJPTAppleAlbumTracks = 25;
+
+// An album that may still take an Apple name: known with its tracks, no Apple name yet, Spotify name without CJK.
+static JPTAlbumInfo *JPTAppleOpenAlbum(NSString *uri, NSDictionary<NSString *, JPTTrackInfo *> *snapshot) {
+    JPTAlbumInfo *album = [snapshot[uri] isKindOfClass:JPTAlbumInfo.class] ? (JPTAlbumInfo *)snapshot[uri] : nil;
+    if (!album.trackURIs.count || JPTAppleAlbumName(uri) || JPTHasCJK(JPTPreferredAlbum(uri, snapshot).name)) return nil;
+    return album;
+}
+
+// Tracks an album entity contributes as title-only jobs: its own tracks with a recording, in disc and track order.
+static NSArray<NSString *> *JPTAppleAlbumTracks(NSString *uri, NSDictionary<NSString *, JPTTrackInfo *> *snapshot) {
+    JPTAlbumInfo *album = JPTAppleOpenAlbum(uri, snapshot);
+    if (!album) return @[];
+    NSMutableArray *tracks = [NSMutableArray array];
+    for (NSString *track in album.trackURIs) {
+        JPTTrackInfo *info = snapshot[track];
+        if ([info isKindOfClass:JPTAlbumInfo.class] || ![info.albumURI isEqualToString:uri]) continue;
+        if (info.isrc.length && info.duration && !JPTHasCJK(info.name) && !JPTAppleTitle(track)) [tracks addObject:track];
+    }
+    [tracks sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        JPTTrackInfo *x = snapshot[a], *y = snapshot[b];
+        if (x.disc != y.disc) return x.disc < y.disc ? NSOrderedAscending : NSOrderedDescending;
+        if (x.number != y.number) return x.number < y.number ? NSOrderedAscending : NSOrderedDescending;
+        return [a compare:b];
+    }];
+    return tracks.count > kJPTAppleAlbumTracks ? [tracks subarrayWithRange:NSMakeRange(0, kJPTAppleAlbumTracks)] : tracks;
+}
+
 #pragma mark - Step
 
 static void JPTAppleRunStep(NSSet<NSString *> *, NSDictionary<NSString *, JPTTrackInfo *> *, void (^)(NSError *));
@@ -259,8 +383,19 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
     JPTLanguagePrefs *prefs = JPTPrefs();
     NSDictionary *snapshot = JPTOriginalSnapshot(), *names = JPTArtistNamesSnapshot();
     NSDictionary *source = tracks.count ? tracks : snapshot;
+    // Album entities: their own tracks enter as title-only jobs, so the album name is known before the album is delivered
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *albumTracks = [NSMutableDictionary dictionary];
+    for (NSString *uri in uris) {
+        if (![uri hasPrefix:@"spotify:album:"] || JPTAppleAlbumClaimed(uri)) continue;
+        NSArray *own = JPTAppleAlbumTracks(uri, snapshot);
+        if (own.count) albumTracks[uri] = own;
+    }
+    NSSet<NSString *> *claimed = albumTracks.count ? JPTAppleBeginAlbums([NSSet setWithArray:albumTracks.allKeys], nil) : [NSSet set];
+    NSMutableSet<NSString *> *candidates = [uris mutableCopy], *titleOnly = [NSMutableSet set];
+    for (NSString *album in claimed) for (NSString *track in albumTracks[album]) if (![uris containsObject:track]) [titleOnly addObject:track];
+    [candidates unionSet:titleOnly];
     NSMutableArray<NSArray *> *titleJobs = [NSMutableArray array], *artistJobs = [NSMutableArray array];
-    for (NSString *uri in [uris.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+    for (NSString *uri in [candidates.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
         if (![uri hasPrefix:@"spotify:track:"]) continue;
         JPTTrackInfo *own = source[uri] ?: snapshot[uri];
         JPTTrackInfo *preferred = JPTPreferredInfoMode(uri, source, snapshot, names, NO);
@@ -273,7 +408,7 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
         NSArray *stores = JPTAppleTitleStores(own.performanceLanguages, prefs);
         if (stores.count && !JPTHasCJK(own.name) && !JPTHasCJK(preferred.name) && !JPTAppleTitle(uri))
             [titleJobs addObject:@[uri, preferred, stores]];
-        if (!JPTAppleArtistEntry(own.performanceLanguages, prefs)) continue;
+        if ([titleOnly containsObject:uri] || !JPTAppleArtistEntry(own.performanceLanguages, prefs)) continue;
         for (NSArray<NSString *> *artist in JPTNamedArtists(preferred, names).artists) {
             if (JPTHasCJK(artist[0]) || JPTHasCJK(names[artist[1]]) || JPTTaggedArtist(artist[1])) continue;
             NSString *latin = artist[0].length ? artist[0] : nil;
@@ -283,20 +418,30 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
             if (latin.length) [artistJobs addObject:@[own, artist[1], latin]];
         }
     }
-    if (!titleJobs.count && !artistJobs.count) { done(nil); return; }
+    if (!titleJobs.count && !artistJobs.count) { JPTAppleEndAlbums(claimed, nil); done(nil); return; }
+    // Albums this step may name; album responses for them wait until it ends
+    NSMutableSet<NSString *> *pending = [NSMutableSet set];
+    for (NSArray *job in titleJobs) {
+        NSString *album = [job[1] albumURI];
+        if (album.length && ![claimed containsObject:album] && JPTAppleOpenAlbum(album, snapshot)) [pending addObject:album];
+    }
+    JPTAppleBeginAlbums(nil, pending);
 
     JPTAppleRun *run = [JPTAppleRun new];
     NSDate *started = NSDate.date;
+    double limit = claimed.count ? kJPTAppleAlbumStepLimit : kJPTAppleStepLimit;
+    run.album = claimed.count > 0; run.deadline = [started dateByAddingTimeInterval:limit];
     __block BOOL completed = NO;
     NSObject *gate = [NSObject new];
     void (^finish)(BOOL) = ^(BOOL apply) {
         @synchronized (gate) { if (completed) return; completed = YES; run.finished = YES; }
+        JPTAppleEndAlbums(claimed, pending);
         if (!apply) JPTLog(@"apple step limit reached after %.2f s; delivered without Apple names", -started.timeIntervalSinceNow);
         NSError *error = !apply ? JPTLookupFailureError(JPTLookupExhausted, @"Apple Music lookup did not finish in time")
             : run.failed ? JPTLookupFailureError(JPTLookupExhausted, @"Apple Music lookup failed") : nil;
         done(error);
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kJPTAppleStepLimit * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(limit * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ finish(NO); });
 
     // Phase 1: songs for every storefront a title may use, and Japan songs as artist evidence.
