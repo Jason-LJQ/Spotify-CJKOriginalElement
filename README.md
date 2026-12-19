@@ -6,7 +6,8 @@ This repository contains prebuilt dylibs and installation instructions.
 
 | Version               | Download | Features |
 |-----------------------| --- | --- |
-| v7.x, current release | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-JPOriginalTitles/releases/download/v7.2/JPOriginalTitles.dylib) | Original names, original metadata and artist names in Credits, SQLite storage and optional metadata refresh on upgrade |
+| v8.x, current release | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v8.0.0/JPOriginalTitles.dylib) | Apple Music names for tracks, albums and artists, a language list for name lookups, and a reorganized management page |
+| v7.2                  | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v7.2/JPOriginalTitles.dylib) | Original names, original metadata and artist names in Credits, SQLite storage and optional metadata refresh on upgrade |
 | v6.3.3                | JPOriginalTitles.dylib] | Original names, artist links, search, associated-album matching and maintenance controls |
 | v5                    | JPOriginalTitles.dylib | Original names in playlists, album pages, the player bar and queue |
 
@@ -40,12 +41,12 @@ Completed lookups without an unambiguous original name keep the available client
 
 ## Compatibility
 
-The current release (v7.2) has been tested with:
+The current release (v8.0.0) has been tested with:
 
 | Spotify for iOS | EeveeSpotify | iOS |
 | --- | --- | --- |
+| 9.2.2 | 7.5.1 | 27.0.1 |
 | 9.2.0 | 7.5.0 | 27.0.1 |
-| 9.1.88 | 7.0.0 | 18.6.2 |
 
 Other Spotify, EeveeSpotify and iOS versions have not been tested but may also work. The plugin checks the classes it hooks at launch and stays inactive if they are missing; the management page shows the hook status.
 
