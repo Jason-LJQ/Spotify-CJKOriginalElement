@@ -20,12 +20,14 @@ static const NSUInteger kJPTAppleConcurrency = 40, kJPTAppleBatch = 25;
 static NSMutableDictionary<NSString *, NSArray<JPTAppleSong *> *> *gAppleSongs;   // "item|ISRC" -> songs (empty: none)
 static NSMutableDictionary<NSString *, JPTAppleArtist *> *gAppleArtists;          // Apple artist ID -> data
 static NSMutableSet<NSString *> *gAppleArtistFetched;                             // "ID|en", "ID|ja", "ID|<item>"
+@class JPTAppleFlight;
+static NSMutableDictionary<NSString *, JPTAppleFlight *> *gAppleFlights;                  // in-flight items, see JPTAppleJoinFlights
 
 static NSObject *JPTAppleLock(void) {
     static NSObject *lock;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        lock = [NSObject new]; gAppleSongs = [NSMutableDictionary dictionary];
+        lock = [NSObject new]; gAppleSongs = [NSMutableDictionary dictionary]; gAppleFlights = [NSMutableDictionary dictionary];
         gAppleArtists = [NSMutableDictionary dictionary]; gAppleArtistFetched = [NSMutableSet set];
     });
     return lock;
@@ -33,7 +35,7 @@ static NSObject *JPTAppleLock(void) {
 
 // Clears the in-memory Apple results (plugin cache reset happens at launch; this serves tests and settings).
 static void JPTClearAppleCache(void) {
-    @synchronized (JPTAppleLock()) { [gAppleSongs removeAllObjects]; [gAppleArtists removeAllObjects]; [gAppleArtistFetched removeAllObjects]; }
+    @synchronized (JPTAppleLock()) { [gAppleSongs removeAllObjects]; [gAppleArtists removeAllObjects]; [gAppleArtistFetched removeAllObjects]; [gAppleFlights removeAllObjects]; }
     @synchronized (JPTLanguagePrefs.class) { [gAppleTitles removeAllObjects]; [gAppleAlbums removeAllObjects]; }
 }
 
@@ -45,6 +47,108 @@ static void JPTClearAppleCache(void) {
 @end
 @implementation JPTAppleRun
 @end
+
+// A request shared by several steps: it ends only when all of them have, keeps the first step's limits, and records
+// failure for the waiters to judge instead of failing the first step directly.
+@interface JPTAppleSharedRun : JPTAppleRun
+@property (nonatomic, strong) JPTAppleRun *owner;
+@property (nonatomic, strong) NSMutableArray<JPTAppleRun *> *runs;   // guarded by self
+@property (atomic) BOOL sharedFailed;
+@end
+@implementation JPTAppleSharedRun
+- (BOOL)finished { @synchronized (self) { for (JPTAppleRun *run in self.runs) if (!run.finished && !run.stopped) return NO; } return YES; }
+- (BOOL)stopped { return self.owner.stopped; }
+- (void)setStopped:(BOOL)stopped { self.owner.stopped = stopped; }
+- (BOOL)album { return self.owner.album; }
+- (NSDate *)deadline { return self.owner.deadline; }
+- (NSUInteger)requests { return self.owner.requests; }
+- (void)setRequests:(NSUInteger)requests { self.owner.requests = requests; }
+- (BOOL)failed { return self.sharedFailed; }
+- (void)setFailed:(BOOL)failed { self.sharedFailed = failed; }
+@end
+
+// One in-flight Apple item ("songs|<item>|ISRC" or "artists|<field>|ID") and the steps waiting on it.
+@interface JPTAppleWaiter : NSObject
+@property (nonatomic, strong) JPTAppleRun *run;
+@property (nonatomic, strong) dispatch_group_t group;
+@property (nonatomic, copy) NSString *identifier;
+@property (nonatomic) BOOL optional;
+@end
+@implementation JPTAppleWaiter
+@end
+@interface JPTAppleFlight : NSObject
+@property (nonatomic) BOOL optional;
+@property (nonatomic, strong) JPTAppleSharedRun *shared;
+@property (nonatomic, strong) NSMutableArray<JPTAppleWaiter *> *waiters;
+@end
+@implementation JPTAppleFlight
+@end
+
+// Items already in flight are joined (the group waits for them); the rest are returned to be fetched. Name lookups
+// join only name lookups, so a note request never stands in for one.
+static NSArray<NSString *> *JPTAppleJoinFlights(JPTAppleRun *run, NSString *prefix, NSArray<NSString *> *ids, BOOL optional, dispatch_group_t group) {
+    NSMutableArray *fresh = [NSMutableArray array];
+    NSUInteger joined = 0;
+    @synchronized (JPTAppleLock()) {
+        for (NSString *identifier in ids) {
+            JPTAppleFlight *flight = gAppleFlights[[prefix stringByAppendingString:identifier]];
+            if (!flight || (flight.optional && !optional)) { [fresh addObject:identifier]; continue; }
+            @synchronized (flight.shared) { [flight.shared.runs addObject:run]; }
+            JPTAppleWaiter *waiter = [JPTAppleWaiter new];
+            waiter.run = run; waiter.group = group; waiter.identifier = identifier; waiter.optional = optional;
+            dispatch_group_enter(group); joined++;
+            [flight.waiters addObject:waiter];
+        }
+    }
+    if (joined) JPTLog(@"apple join %@ %lu in flight", prefix, (unsigned long)joined);
+    return fresh;
+}
+static NSDictionary<NSString *, JPTAppleFlight *> *JPTAppleOpenFlights(JPTAppleSharedRun *shared, NSString *prefix, NSArray<NSString *> *batch, BOOL optional) {
+    NSMutableDictionary *flights = [NSMutableDictionary dictionary];
+    @synchronized (JPTAppleLock()) {
+        for (NSString *identifier in batch) {
+            JPTAppleFlight *flight = [JPTAppleFlight new];
+            flight.optional = optional; flight.shared = shared; flight.waiters = [NSMutableArray array];
+            flights[identifier] = flight; gAppleFlights[[prefix stringByAppendingString:identifier]] = flight;
+        }
+    }
+    return flights;
+}
+// After a shared request: waiters of a success read the cache; waiters of a failure ask once more on their own
+// (one request per step, never joining again), so one failed request does not fail every step that shared it.
+static void JPTAppleCloseFlights(NSString *prefix, NSDictionary<NSString *, JPTAppleFlight *> *flights, BOOL failed,
+                                 void (^refetch)(JPTAppleRun *run, NSArray<NSString *> *ids, BOOL optional, dispatch_group_t group)) {
+    NSMutableArray<JPTAppleWaiter *> *waiters = [NSMutableArray array];
+    @synchronized (JPTAppleLock()) {
+        for (NSString *identifier in flights) {
+            NSString *key = [prefix stringByAppendingString:identifier];
+            if (gAppleFlights[key] == flights[identifier]) [gAppleFlights removeObjectForKey:key];
+            [waiters addObjectsFromArray:flights[identifier].waiters];
+        }
+    }
+    if (failed) {
+        NSMutableArray<NSMutableArray<JPTAppleWaiter *> *> *buckets = [NSMutableArray array];
+        for (JPTAppleWaiter *waiter in waiters) {
+            NSMutableArray *bucket = nil;
+            for (NSMutableArray<JPTAppleWaiter *> *b in buckets)
+                if (b[0].run == waiter.run && b[0].group == waiter.group && b[0].optional == waiter.optional) { bucket = b; break; }
+            if (!bucket) { bucket = [NSMutableArray array]; [buckets addObject:bucket]; }
+            [bucket addObject:waiter];
+        }
+        for (NSArray<JPTAppleWaiter *> *bucket in buckets) {
+            JPTAppleRun *run = bucket[0].run;
+            if (run.finished || run.stopped) continue;
+            JPTLog(@"apple retry %@ %lu after a shared request failed", prefix, (unsigned long)bucket.count);
+            refetch(run, [bucket valueForKey:@"identifier"], bucket[0].optional, bucket[0].group);
+        }
+    }
+    for (JPTAppleWaiter *waiter in waiters) dispatch_group_leave(waiter.group);
+}
+static JPTAppleSharedRun *JPTAppleShare(JPTAppleRun *run) {
+    JPTAppleSharedRun *shared = [JPTAppleSharedRun new];
+    shared.owner = run; shared.runs = [NSMutableArray arrayWithObject:run];
+    return shared;
+}
 
 enum { JPTAppleSessionAPI, JPTAppleSessionToken, JPTAppleSessionAlbum };
 // amp-api requests time out after 3 s; the token download (a multi-megabyte script) gets 20 s; album steps' requests
@@ -239,34 +343,51 @@ static NSString *JPTAppleJoined(NSArray<NSString *> *values) {
 }
 
 // Songs for ISRCs in one list item's storefront, cached per item and ISRC (including "none").
-static void JPTAppleFetchSongs(JPTAppleRun *run, NSString *item, NSArray<NSString *> *isrcs, BOOL optional, dispatch_group_t group) {
+static void JPTAppleFetchSongsJoining(JPTAppleRun *run, NSString *item, NSArray<NSString *> *isrcs, BOOL optional, dispatch_group_t group, BOOL join) {
     NSArray *store = JPTAppleStore(item);
+    NSString *prefix = [NSString stringWithFormat:@"songs|%@|", item];
+    // ISRCs another step is already fetching are waited for, not asked again
+    if (join) isrcs = JPTAppleJoinFlights(run, prefix, isrcs, optional, group);
     for (NSUInteger offset = 0; offset < isrcs.count; offset += kJPTAppleBatch) {
         NSArray *batch = [isrcs subarrayWithRange:NSMakeRange(offset, MIN(kJPTAppleBatch, isrcs.count - offset))];
         NSString *path = [NSString stringWithFormat:@"catalog/%@/songs?filter%%5Bisrc%%5D=%@&include=albums&l=%@", store[0], JPTAppleJoined(batch), store[1]];
+        JPTAppleSharedRun *shared = JPTAppleShare(run);
+        NSDictionary *flights = JPTAppleOpenFlights(shared, prefix, batch, optional);
         dispatch_group_enter(group);
-        JPTAppleGet(run, path, optional, ^(NSData *body) {
+        JPTAppleGet(shared, path, optional, ^(NSData *body) {
             NSDictionary *songs = body ? JPTAppleParseSongs(body, batch) : nil;
-            if (body && !songs && !optional) run.failed = YES;
+            BOOL failed = shared.sharedFailed || (body && !songs);
+            if (failed && !optional) run.failed = YES;
             if (songs) @synchronized (JPTAppleLock()) {
                 for (NSString *isrc in songs) gAppleSongs[[NSString stringWithFormat:@"%@|%@", item, isrc]] = songs[isrc];
             }
+            JPTAppleCloseFlights(prefix, flights, failed, ^(JPTAppleRun *other, NSArray *ids, BOOL otherOptional, dispatch_group_t otherGroup) {
+                JPTAppleFetchSongsJoining(other, item, ids, otherOptional, otherGroup, NO);
+            });
             dispatch_group_leave(group);
         });
     }
 }
+static void JPTAppleFetchSongs(JPTAppleRun *run, NSString *item, NSArray<NSString *> *isrcs, BOOL optional, dispatch_group_t group) {
+    JPTAppleFetchSongsJoining(run, item, isrcs, optional, group, YES);
+}
 
 // Artist fields: "en" (Japan, l=en-US), "ja" (Japan, l=ja with top songs) or a list item's storefront name.
-static void JPTAppleFetchArtists(JPTAppleRun *run, NSString *field, NSArray<NSString *> *identifiers, dispatch_group_t group) {
+static void JPTAppleFetchArtistsJoining(JPTAppleRun *run, NSString *field, NSArray<NSString *> *identifiers, dispatch_group_t group, BOOL join) {
     NSArray *store = [field isEqualToString:@"en"] ? @[@"jp", @"en-US"] : JPTAppleStore(field);
+    NSString *prefix = [NSString stringWithFormat:@"artists|%@|", field];
+    if (join) identifiers = JPTAppleJoinFlights(run, prefix, identifiers, NO, group);
     for (NSUInteger offset = 0; offset < identifiers.count; offset += kJPTAppleBatch) {
         NSArray *batch = [identifiers subarrayWithRange:NSMakeRange(offset, MIN(kJPTAppleBatch, identifiers.count - offset))];
         NSString *path = [NSString stringWithFormat:@"catalog/%@/artists?ids=%@&l=%@%@", store[0], JPTAppleJoined(batch), store[1],
                           [field isEqualToString:@"ja"] ? @"&views=top-songs" : @""];
+        JPTAppleSharedRun *shared = JPTAppleShare(run);
+        NSDictionary *flights = JPTAppleOpenFlights(shared, prefix, batch, NO);
         dispatch_group_enter(group);
-        JPTAppleGet(run, path, NO, ^(NSData *body) {
+        JPTAppleGet(shared, path, NO, ^(NSData *body) {
             NSDictionary *found = body ? JPTAppleParseArtists(body) : nil;
-            if (body && !found) run.failed = YES;
+            BOOL failed = shared.sharedFailed || (body && !found);
+            if (failed) run.failed = YES;
             if (found) @synchronized (JPTAppleLock()) {
                 for (NSString *identifier in batch) {
                     JPTAppleArtist *artist = gAppleArtists[identifier];
@@ -279,9 +400,15 @@ static void JPTAppleFetchArtists(JPTAppleRun *run, NSString *field, NSArray<NSSt
                     [gAppleArtistFetched addObject:[NSString stringWithFormat:@"%@|%@", identifier, field]];
                 }
             }
+            JPTAppleCloseFlights(prefix, flights, failed, ^(JPTAppleRun *other, NSArray *ids, BOOL otherOptional, dispatch_group_t otherGroup) {
+                JPTAppleFetchArtistsJoining(other, field, ids, otherGroup, NO);
+            });
             dispatch_group_leave(group);
         });
     }
+}
+static void JPTAppleFetchArtists(JPTAppleRun *run, NSString *field, NSArray<NSString *> *identifiers, dispatch_group_t group) {
+    JPTAppleFetchArtistsJoining(run, field, identifiers, group, YES);
 }
 
 static NSArray<JPTAppleSong *> *JPTAppleCachedSongs(NSString *item, NSString *isrc) {

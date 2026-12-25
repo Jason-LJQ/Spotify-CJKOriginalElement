@@ -459,6 +459,34 @@ int main(void) { @autoreleasepool {
     Check(elapsed >= 0 && elapsed < 1.0 && gStepError && songRequests == 2 && !JPTAppleAlbumName(@"spotify:album:iiii"),
           @"album step: a second 503 fails the step at once (strict mode blocks)");
 
+    // 18. Steps asking for the same songs at the same time share one request; its answer and failure reach both
+    for (int round = 0; round < 2; round++) {
+        __block BOOL holding = YES;
+        Reset(^NSArray *(NSURLRequest *r) { return holding && [r.URL.path hasSuffix:@"/songs"] ? nil : Catalogue(r); });
+        NSDictionary *tracks = Tracks(3);
+        dispatch_group_t both = dispatch_group_create();
+        __block NSError *firstError = nil, *secondError = nil;
+        dispatch_group_enter(both);
+        JPTAppleStep([NSSet setWithArray:tracks.allKeys], tracks, ^(NSError *error) { firstError = error; dispatch_group_leave(both); });
+        WaitHeld(1);
+        NSUInteger alone; @synchronized (gRequests) { alone = gRequests.count; }
+        dispatch_group_enter(both);
+        JPTAppleStep([NSSet setWithArray:tracks.allKeys], tracks, ^(NSError *error) { secondError = error; dispatch_group_leave(both); });
+        [NSThread sleepForTimeInterval:0.1];
+        NSUInteger shared; @synchronized (gRequests) { shared = gRequests.count; }
+        holding = NO;
+        ReleaseHeld(round ? ^NSArray *(NSURLRequest *r) { return @[@503, [NSData data]]; } : ^NSArray *(NSURLRequest *r) { return Catalogue(r); });
+        BOOL timedOut = dispatch_group_wait(both, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0;
+        if (!round) Check(!timedOut && alone >= 1 && shared == alone && !firstError && !secondError
+                          && [[JPTAppleTitle(@"spotify:track:t0000") firstObject] isEqualToString:@"ファンサ0000"],
+                          [NSString stringWithFormat:@"a second step joins the songs request in flight (%lu requests, not %lu)", (unsigned long)shared, (unsigned long)(alone * 2)]);
+        else {
+            NSUInteger after; @synchronized (gRequests) { after = gRequests.count; }
+            Check(!timedOut && shared == alone && firstError && !secondError && after > alone && [[JPTAppleTitle(@"spotify:track:t0000") firstObject] isEqualToString:@"ファンサ0000"],
+                  @"a failed shared request fails its own step; a step waiting on it asks once more on its own");
+        }
+    }
+
     printf("%lu checks, %lu failures\n", (unsigned long)checks, (unsigned long)failures);
     return failures ? 1 : 0;
 } }
