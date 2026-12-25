@@ -6,7 +6,7 @@ This repository contains prebuilt dylibs and installation instructions.
 
 | Version               | Download | Features |
 |-----------------------| --- | --- |
-| v8.0.2, current release | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v8.0.2/JPOriginalTitles.dylib) | Apple Music names for tracks, albums and artists, a language list for name lookups, and a reorganized management page |
+| v8.1.1, current release | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v8.1.1/JPOriginalTitles.dylib) | Apple Music names for tracks, albums and artists, Apple Music title notes, a language list for name lookups, and a reorganized management page |
 | v7.2                  | [JPOriginalTitles.dylib](https://github.com/Jason-LJQ/Spotify-CJKOriginalElement/releases/download/v7.2/JPOriginalTitles.dylib) | Original names, original metadata and artist names in Credits, SQLite storage and optional metadata refresh on upgrade |
 | v6.3.3                | JPOriginalTitles.dylib] | Original names, artist links, search, associated-album matching and maintenance controls |
 | v5                    | JPOriginalTitles.dylib | Original names in playlists, album pages, the player bar and queue |
@@ -33,9 +33,10 @@ The plugin rewrites metadata in Spotify's networking layer without changing the 
 - Uses a track's canonical release when it supplies an original CJK name. Otherwise, it can follow a server-provided album association, an observed reverse canonical link or a sibling track’s canonical release. Indirect track matches require a unique ISRC with identical duration, disc and track number; reverse and sibling matches require a canonical link to the requested track or to its resolved, non-CJK canonical target. Sibling-release discovery runs only when the observed performance language is Japanese, undetermined, non-linguistic, or absent.
 - Looks up artist names independently in the order of a configurable language list (Simplified Chinese, then Japanese by default; Traditional Chinese for Taiwan and Hong Kong and Korean are optional). Songs tagged as Japanese, Chinese or Korean use their own language first unless **Follow List Order** is on. Japanese names must contain kanji or hiragana; pure katakana names are rejected without language evidence.
 - Optionally names tracks, albums and artists from Apple Music's public catalog (**Apple Music Lookup**, on by default) when Spotify's own data still has no CJK name. Tracks match by ISRC with a duration within 2 seconds; album names apply only to the matched album, without Apple's " - Single" or " - EP" suffix; artist names require matching Apple artist records. Album entries without a CJK name look up up to 25 of their own tracks, so album pages can show the Apple name on first load. Only display names change, never links or playback.
+- Adds a title note to track and album names Spotify already sends in CJK (**Title Notes**, on by default, needs Apple Music): the first Apple Music name that differs, from the storefronts of the languages in use and then the US storefront, shown as **Name｜Note**. Each storefront's name must be in its own script (Han for Chinese, kana for Japanese, Hangul for Korean, no CJK for the US storefront, so romanizations count); names that differ only in Chinese glyph forms or by an added suffix are skipped. Album notes use the matching Apple album. Songs renamed by the plugin keep **Original｜Previous** instead.
 - Resolves names on original-release artist entities before retaining the client's artist links, and applies learned names to artist entities, track contributors and search results. Playlist names remain user content.
 - Handles plain and gzip metadata requests and removes old name-query etags so refreshed metadata can be rewritten.
-- Processes large original-name lookups in batches with limited concurrency. Request failures can retry in smaller batches, and incomplete responses retry only the affected entities. By default, verified changes are retained, while unresolved names and unparseable entries keep Spotify’s values. Failed items remain retryable; diagnostics record warnings when enabled.
+- Processes large original-name lookups in batches, up to twelve requests at a time; concurrent responses share Apple Music requests already in flight. Request failures can retry in smaller batches, and incomplete responses retry only the affected entities. By default, verified changes are retained, while unresolved names and unparseable entries keep Spotify’s values. Failed items remain retryable; diagnostics record warnings when enabled.
 
 Completed lookups without an unambiguous original name keep the available client value. The plugin does not guess replacements by title, change the app language or unlock region-restricted content.
 
@@ -68,11 +69,12 @@ The English management page has five sections. When a setting change needs clear
 
 - **Names**
   - **Language Priority**: languages in use, in order (drag to reorder, remove or add). Each item is a Spotify lookup language and an Apple Music storefront. The default is 简体中文 → 日本語.
-  - **Apple Music** (on by default): when a track still has no CJK name after Spotify's lookups, the plugin sends its ISRC, and for artists the Apple artist IDs found from those songs, to Apple's public Apple Music catalog API (`amp-api.music.apple.com`) for the storefronts of the languages in use. Requests use a public web token fetched from `music.apple.com` and carry no Spotify account data. Each response waits at most 5 seconds for Apple, or 8 seconds when it contains album entries (album entries also wait for Apple lookups already running for the same album); failures keep Spotify's values. Turning it off stops all Apple requests.
+  - **Apple Music** (on by default): when a track still has no CJK name after Spotify's lookups, the plugin sends its ISRC, and for artists the Apple artist IDs found from those songs, to Apple's public Apple Music catalog API (`amp-api.music.apple.com`) for the storefronts of the languages in use. With **Title Notes** on, ISRCs of tracks with CJK names are also sent, including to the US storefront. Requests use a public web token fetched from `music.apple.com` and carry no Spotify account data. Each response waits at most 5 seconds for Apple, or 8 seconds when it contains album entries (album entries also wait for Apple lookups already running for the same album); failures keep Spotify's values. Turning it off stops all Apple requests.
 - **Display**
   - **Show Previous Titles** (on by default): changed songs show as Original｜Previous.
   - **Show Previous Credits Artists** (on by default): renamed Credits artists show as Original｜Previous. Affects only Credits.
   - **Artist Name Notes** (off by default): add another name in brackets after an artist name, such as ツユ (TUYU). Artists are then looked up in every language in use at once.
+  - **Title Notes** (on by default, needs Apple Music): CJK track and album names add a note from Apple Music, shown as Name｜Note. Note requests never fail a response, including in strict mode.
 - **Advanced → Matching Rules**
   - **Follow List Order** (off by default): always use the list order, even for songs tagged with another listed language.
   - **Songs Tagged in Other Languages** (on by default; shown only with a Chinese item, needs Apple Music): songs tagged English or another unlisted language accept only Chinese-storefront names containing Han characters from artists with Chinese, Japanese or Korean songs.
@@ -86,7 +88,7 @@ Spotify caches the names and Credits it has received, so changed settings show o
 
 | Cache | Effect |
 | --- | --- |
-| **Plugin Cache** | Clear original-name lookups, learned artist names and previous-metadata records. |
+| **Plugin Cache** | Clear original-name lookups, learned artist names, previous-metadata records and title notes. |
 | **Spotify Metadata** | Clear `PersistentCache/Users/*/primary.ldb`. The library resyncs online; plugin data and playback resume state are retained unless selected separately. |
 | **Playback Resume State** | Delete `PersistentCache/Users/*/context_player_state_restore` directly, without a backup. Clear the saved playback queue and position. |
 
