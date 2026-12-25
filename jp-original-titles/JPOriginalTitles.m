@@ -1441,13 +1441,16 @@ static BOOL JPTBlockDelivery(NSError *error, NSSet *uris) {
 
 
 // Check cancellation when work reaches its request limit.
+// Spotify lookups in flight at once (12 ran clean in the real-endpoint tests of progress 59.2-59.3).
+static const NSInteger kJPTLookupConcurrency = 12;
 static void JPTLookupRequest(NSURLRequest *request, NSURLRequest *owner, void (^done)(NSData *, NSURLResponse *, NSError *)) {
     static NSOperationQueue *queue;
     static NSURLSession *session;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        queue = [NSOperationQueue new]; queue.maxConcurrentOperationCount = 3;
+        queue = [NSOperationQueue new]; queue.maxConcurrentOperationCount = kJPTLookupConcurrency;
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.HTTPMaximumConnectionsPerHost = kJPTLookupConcurrency;
 #ifdef JPT_LOOKUP_TEST_PROTOCOL
         config.protocolClasses = @[NSClassFromString(@"JPTTestTransportProtocol")];
 #endif

@@ -1,4 +1,4 @@
-// Hold real URLSession requests to verify the lookup scheduling limit (three at a time).
+// Hold real URLSession requests to verify the lookup scheduling limit (kJPTLookupConcurrency at a time).
 #define JPT_MANAGEMENT_TEST 1
 #define JPT_LOOKUP_TEST_PROTOCOL 1
 #include "../JPOriginalTitles.m"
@@ -44,17 +44,19 @@ static BOOL Wait(dispatch_semaphore_t semaphore, double seconds) {
 }
 int main(void) { @autoreleasepool {
     held = [NSMutableArray array]; completed = dispatch_semaphore_create(0); started = dispatch_semaphore_create(0);
-    for (NSUInteger i = 0; i < 5; i++) Submit(i);
-    for (NSUInteger i = 0; i < 3; i++) Check(Wait(started, 2), @"three requests start");
-    Check(!Wait(started, 0.15), @"the fourth request waits at the limit");
-    @synchronized (held) { Check(active == 3, @"three requests are active"); }
+    const NSUInteger limit = (NSUInteger)kJPTLookupConcurrency, total = limit + 2;
+    Check(limit == 12, @"the lookup limit is twelve");
+    for (NSUInteger i = 0; i < total; i++) Submit(i);
+    for (NSUInteger i = 0; i < limit; i++) Check(Wait(started, 2), @"requests up to the limit start");
+    Check(!Wait(started, 0.15), @"the next request waits at the limit");
+    @synchronized (held) { Check(active == limit, @"the limit of requests is active"); }
     ReleaseOne();
     Check(Wait(started, 2), @"finishing one request starts a queued one");
     Check(!Wait(started, 0.1), @"only one queued request starts per finished request");
     ReleaseOne();
     Check(Wait(started, 2), @"the last queued request starts");
-    for (NSUInteger i = 0; i < 3; i++) ReleaseOne();
-    for (NSUInteger i = 0; i < 5; i++) Check(Wait(completed, 2), @"request completion is delivered");
-    Check(peak == 3, @"observed peak concurrency is three");
+    for (NSUInteger i = 0; i < limit; i++) ReleaseOne();
+    for (NSUInteger i = 0; i < total; i++) Check(Wait(completed, 2), @"request completion is delivered");
+    Check(peak == limit, @"observed peak concurrency equals the limit");
     printf("%lu checks passed\n", (unsigned long)checks); return 0;
 } }

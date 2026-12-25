@@ -13,8 +13,8 @@ static NSString *const kJPTLoggingKey = @"JPOriginalTitlesLoggingEnabled";
 static NSString *const kJPTResetRequestKey = @"JPOriginalTitlesResetRequest";
 static NSString *const kJPTLastResetKey = @"JPOriginalTitlesLastReset";
 static NSString *const kJPTMetadataPromptKey = @"JPOriginalTitlesMetadataPromptOffered";
-static NSString *const kJPTBuild = @"v8.1.0";
-static NSString *const kJPTBuildID = @"20261225-v810-exp";
+static NSString *const kJPTBuild = @"v8.1.1";
+static NSString *const kJPTBuildID = @"20261225-v811-exp";
 // Each of the two log files keeps up to 5 MB, so the diagnostics stay within 10 MB.
 static const NSUInteger kJPTLogLimit = 5 * 1024 * 1024;
 static atomic_bool gJPTLogging;
