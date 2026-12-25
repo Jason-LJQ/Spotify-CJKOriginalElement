@@ -155,8 +155,10 @@ static NSString *JPTAppleToken(NSString *rejected) {
         if (JPTAppleTokenUsable(gAppleToken)) return gAppleToken;
         if (gAppleTokenDownloads >= (gAppleTokenStoredAtLaunch ? 1 : 2)) return nil;
         gAppleTokenDownloads++;
+        NSDate *started = NSDate.date;
         NSString *token = JPTAppleDownloadToken();
-        JPTLog(@"apple token download %@", token ? @"ok" : @"failed");
+        JPTLog(@"apple token download %@ in %.0f ms (download %lu, stored at launch %d)", token ? @"ok" : @"failed",
+               -started.timeIntervalSinceNow * 1000, (unsigned long)gAppleTokenDownloads, gAppleTokenStoredAtLaunch);
         if (token) { gAppleToken = token; [NSUserDefaults.standardUserDefaults setObject:token forKey:kJPTAppleTokenKey]; }
         return token;
     }
@@ -167,14 +169,32 @@ static NSString *JPTAppleToken(NSString *rejected) {
 // amp-api GET; 401 renews the token once; 403 or 429 stops the rest of this response's Apple requests.
 // 404 is a completed answer; any other failure marks the run failed (strict mode blocks on it). In album steps a
 // request may use the rest of the step, and one transport failure or server error is retried while time is left.
-static void JPTAppleGet(JPTAppleRun *run, NSString *path, void (^done)(NSData *)) {
-    [JPTAppleQueue() addOperationWithBlock:^{
-        if (run.stopped || run.finished) { done(nil); return; }
+// Short form of an amp-api path for the log: storefront, resource and item count.
+static NSString *JPTAppleLogPath(NSString *path) {
+    NSArray *parts = [[path componentsSeparatedByString:@"?"].firstObject componentsSeparatedByString:@"/"];
+    NSRange ids = [path rangeOfString:@"%5D="]; if (ids.location == NSNotFound) ids = [path rangeOfString:@"ids="];
+    NSString *list = ids.location == NSNotFound ? @"" : [[path substringFromIndex:NSMaxRange(ids)] componentsSeparatedByString:@"&"].firstObject;
+    return [NSString stringWithFormat:@"%@/%@ x%lu", parts.count > 1 ? parts[1] : @"?", parts.lastObject ?: @"?",
+            (unsigned long)(list.length ? [list componentsSeparatedByString:@","].count : 0)];
+}
+
+// Optional requests (title notes only) queue behind the rest, use the short session, are not retried and never
+// mark the run failed.
+static void JPTAppleGet(JPTAppleRun *run, NSString *path, BOOL optional, void (^done)(NSData *)) {
+    NSDate *queued = NSDate.date;
+    NSBlockOperation *operation = [NSBlockOperation blockOperationWithBlock:^{
+        if (run.stopped || run.finished) {
+            JPTLog(@"apple skip %@ (%@, queued %.0f ms)", JPTAppleLogPath(path), run.stopped ? @"stopped" : @"step ended", -queued.timeIntervalSinceNow * 1000);
+            done(nil); return;
+        }
+        NSDate *picked = NSDate.date;
         NSData *body = nil;
         NSString *rejected = nil;
         BOOL failed = YES, retried = NO;
         for (int attempt = 0; attempt < 2 && !run.stopped && !run.finished; attempt++) {
+            NSDate *tokenStart = NSDate.date;
             NSString *token = JPTAppleToken(rejected);
+            if (-tokenStart.timeIntervalSinceNow > 0.05) JPTLog(@"apple token wait %.0f ms", -tokenStart.timeIntervalSinceNow * 1000);
             if (!token) { JPTLog(@"apple token unavailable"); break; }
             NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[@"https://amp-api.music.apple.com/v1/" stringByAppendingString:path]]];
             request.HTTPShouldHandleCookies = NO;
@@ -183,16 +203,19 @@ static void JPTAppleGet(JPTAppleRun *run, NSString *path, void (^done)(NSData *)
             [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
             NSInteger status = 0;
             run.requests++;
-            if (run.album) {
+            NSDate *sent = NSDate.date;
+            if (run.album && !optional) {
                 request.timeoutInterval = MAX(run.deadline.timeIntervalSinceNow, 0.1);
                 body = JPTAppleFetchWith(request, &status, JPTAppleSessionAlbum);
             } else {
                 body = JPTAppleFetch(request, &status);
             }
+            JPTLog(@"apple GET %@: HTTP %ld, %lu bytes, %.0f ms (queued %.0f ms)", JPTAppleLogPath(path), (long)status,
+                   (unsigned long)body.length, -sent.timeIntervalSinceNow * 1000, [picked timeIntervalSinceDate:queued] * 1000);
             if (status != 200) body = nil;
             if (status == 200 || status == 404) { failed = NO; break; }
             if (status == 403 || status == 429) { run.stopped = YES; JPTLog(@"apple HTTP %ld: stop", (long)status); break; }
-            if (run.album && !retried && (status == 0 || status >= 500) && run.deadline.timeIntervalSinceNow > 0.5) {
+            if (run.album && !optional && !retried && (status == 0 || status >= 500) && run.deadline.timeIntervalSinceNow > 0.5) {
                 retried = YES; attempt--;
                 JPTLog(@"apple request failed HTTP %ld: retry", (long)status);
                 continue;
@@ -200,9 +223,12 @@ static void JPTAppleGet(JPTAppleRun *run, NSString *path, void (^done)(NSData *)
             if (status != 401) { JPTLog(@"apple request failed HTTP %ld", (long)status); break; }
             rejected = token;
         }
-        if (failed) run.failed = YES;
+        if (failed && !optional) run.failed = YES;
         done(body);
     }];
+    // Name lookups go ahead of queued note requests.
+    if (optional) operation.queuePriority = NSOperationQueuePriorityVeryLow;
+    [JPTAppleQueue() addOperation:operation];
 }
 
 static NSString *JPTAppleJoined(NSArray<NSString *> *values) {
@@ -213,15 +239,15 @@ static NSString *JPTAppleJoined(NSArray<NSString *> *values) {
 }
 
 // Songs for ISRCs in one list item's storefront, cached per item and ISRC (including "none").
-static void JPTAppleFetchSongs(JPTAppleRun *run, NSString *item, NSArray<NSString *> *isrcs, dispatch_group_t group) {
+static void JPTAppleFetchSongs(JPTAppleRun *run, NSString *item, NSArray<NSString *> *isrcs, BOOL optional, dispatch_group_t group) {
     NSArray *store = JPTAppleStore(item);
     for (NSUInteger offset = 0; offset < isrcs.count; offset += kJPTAppleBatch) {
         NSArray *batch = [isrcs subarrayWithRange:NSMakeRange(offset, MIN(kJPTAppleBatch, isrcs.count - offset))];
         NSString *path = [NSString stringWithFormat:@"catalog/%@/songs?filter%%5Bisrc%%5D=%@&include=albums&l=%@", store[0], JPTAppleJoined(batch), store[1]];
         dispatch_group_enter(group);
-        JPTAppleGet(run, path, ^(NSData *body) {
+        JPTAppleGet(run, path, optional, ^(NSData *body) {
             NSDictionary *songs = body ? JPTAppleParseSongs(body, batch) : nil;
-            if (body && !songs) run.failed = YES;
+            if (body && !songs && !optional) run.failed = YES;
             if (songs) @synchronized (JPTAppleLock()) {
                 for (NSString *isrc in songs) gAppleSongs[[NSString stringWithFormat:@"%@|%@", item, isrc]] = songs[isrc];
             }
@@ -238,7 +264,7 @@ static void JPTAppleFetchArtists(JPTAppleRun *run, NSString *field, NSArray<NSSt
         NSString *path = [NSString stringWithFormat:@"catalog/%@/artists?ids=%@&l=%@%@", store[0], JPTAppleJoined(batch), store[1],
                           [field isEqualToString:@"ja"] ? @"&views=top-songs" : @""];
         dispatch_group_enter(group);
-        JPTAppleGet(run, path, ^(NSData *body) {
+        JPTAppleGet(run, path, NO, ^(NSData *body) {
             NSDictionary *found = body ? JPTAppleParseArtists(body) : nil;
             if (body && !found) run.failed = YES;
             if (found) @synchronized (JPTAppleLock()) {
@@ -324,7 +350,12 @@ static void JPTAppleAwaitAlbums(NSSet<NSString *> *uris, void (^ready)(void)) {
     for (NSString *uri in uris) if ([uri hasPrefix:@"spotify:album:"] && !JPTAppleAlbumName(uri)) [open addObject:uri];
     NSObject *gate = [NSObject new];
     __block NSUInteger remaining = 0; __block BOOL fired = NO;
-    void (^fire)(void) = ^{ @synchronized (gate) { if (fired) return; fired = YES; } ready(); };
+    NSDate *waitStart = NSDate.date;
+    void (^fire)(void) = ^{
+        @synchronized (gate) { if (fired) return; fired = YES; }
+        if (-waitStart.timeIntervalSinceNow > 0.01) JPTLog(@"album wait ended after %.0f ms", -waitStart.timeIntervalSinceNow * 1000);
+        ready();
+    };
     dispatch_block_t arrived = ^{ BOOL last; @synchronized (gate) { last = remaining && --remaining == 0; } if (last) fire(); };
     @synchronized (JPTAppleAlbumWorkLock()) {
         for (NSString *album in open) {
@@ -418,7 +449,32 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
             if (latin.length) [artistJobs addObject:@[own, artist[1], latin]];
         }
     }
-    if (!titleJobs.count && !artistJobs.count) { JPTAppleEndAlbums(claimed, nil); done(nil); return; }
+    // Title notes: names Spotify already sends in CJK look for an Apple name in list order, then the US storefront
+    NSMutableArray<NSArray *> *noteJobs = [NSMutableArray array];   // @[URI, Spotify name, recording, album?]
+    NSArray<NSString *> *noteStores = JPTTitleNotesEnabled() ? JPTNoteStores(prefs) : @[];
+    if (noteStores.count) {
+        NSMutableSet *noted = [NSMutableSet set];
+        void (^note)(NSString *, NSString *, JPTTrackInfo *, BOOL) = ^(NSString *uri, NSString *base, JPTTrackInfo *info, BOOL album) {
+            if (!uri.length || [noted containsObject:uri] || !base.length || !JPTHasCJK(JPTAppleTitleBody(base))) return;
+            if (!info.isrc.length || !info.duration || [JPTTitleNoteRecord(uri)[0] isEqualToString:base]) return;
+            [noted addObject:uri]; [noteJobs addObject:@[uri, base, info, @(album)]];
+        };
+        for (NSString *uri in [uris.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+            JPTTrackInfo *own = source[uri] ?: snapshot[uri];
+            if ([uri hasPrefix:@"spotify:track:"] && ![own isKindOfClass:JPTAlbumInfo.class]) {
+                note(uri, own.name, own, NO);
+                if (own.albumURI.length) note(own.albumURI, own.albumName, own, YES);
+            } else if ([own isKindOfClass:JPTAlbumInfo.class]) {
+                // An album entry uses one of its own recordings
+                for (NSString *track in [((JPTAlbumInfo *)own).trackURIs.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+                    JPTTrackInfo *info = source[track] ?: snapshot[track];
+                    if ([info isKindOfClass:JPTAlbumInfo.class] || !info.isrc.length || !info.duration) continue;
+                    note(uri, own.name, info, YES); break;
+                }
+            }
+        }
+    }
+    if (!titleJobs.count && !artistJobs.count && !noteJobs.count) { JPTAppleEndAlbums(claimed, nil); done(nil); return; }
     // Albums this step may name; album responses for them wait until it ends
     NSMutableSet<NSString *> *pending = [NSMutableSet set];
     for (NSArray *job in titleJobs) {
@@ -436,7 +492,7 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
     void (^finish)(BOOL) = ^(BOOL apply) {
         @synchronized (gate) { if (completed) return; completed = YES; run.finished = YES; }
         JPTAppleEndAlbums(claimed, pending);
-        if (!apply) JPTLog(@"apple step limit reached after %.2f s; delivered without Apple names", -started.timeIntervalSinceNow);
+        if (!apply) JPTLog(@"apple step limit reached after %.2f s with %lu requests sent; delivered without Apple names", -started.timeIntervalSinceNow, (unsigned long)run.requests);
         NSError *error = !apply ? JPTLookupFailureError(JPTLookupExhausted, @"Apple Music lookup did not finish in time")
             : run.failed ? JPTLookupFailureError(JPTLookupExhausted, @"Apple Music lookup failed") : nil;
         done(error);
@@ -453,10 +509,45 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
     };
     for (NSArray *job in titleJobs) for (NSString *item in job[2]) want(item, [job[1] isrc]);
     for (NSArray *job in artistJobs) want(@"ja", [job[0] isrc]);
-    dispatch_group_t songs = dispatch_group_create();
-    for (NSString *item in wanted) JPTAppleFetchSongs(run, item, wanted[item].array, songs);
+    // Note-only ISRCs go in their own requests, so names never wait on or fail with them.
+    NSMutableDictionary<NSString *, NSMutableOrderedSet *> *optional = [NSMutableDictionary dictionary];
+    for (NSArray *job in noteJobs) for (NSString *item in noteStores) {
+        NSString *isrc = [job[2] isrc].uppercaseString;
+        if (!isrc.length || JPTAppleCachedSongs(item, isrc) || [wanted[item] containsObject:isrc]) continue;
+        if (!optional[item]) optional[item] = [NSMutableOrderedSet orderedSet];
+        [optional[item] addObject:isrc];
+    }
+    NSMutableArray *plan = [NSMutableArray array];
+    for (NSString *item in wanted) [plan addObject:[NSString stringWithFormat:@"%@ %lu", item, (unsigned long)wanted[item].count]];
+    for (NSString *item in optional) [plan addObject:[NSString stringWithFormat:@"%@ %lu notes", item, (unsigned long)optional[item].count]];
+    JPTLog(@"apple step start: %lu URIs, titles %lu, artists %lu, notes %lu, songs to fetch {%@}, limit %.0f s",
+           (unsigned long)uris.count, (unsigned long)titleJobs.count, (unsigned long)artistJobs.count, (unsigned long)noteJobs.count,
+           [plan componentsJoinedByString:@", "], limit);
+    // Notes use whatever storefronts answered; one still open is retried when the URI comes back.
+    void (^recordNotes)(void) = ^{
+        NSDictionary *latest = JPTOriginalSnapshot();
+        NSMutableDictionary<NSString *, NSArray<NSString *> *> *records = [NSMutableDictionary dictionary];
+        NSUInteger found = 0;
+        for (NSArray *job in noteJobs) {
+            NSString *uri = job[0], *base = job[1]; JPTTrackInfo *info = job[2]; BOOL album = [job[3] boolValue];
+            NSMutableDictionary *byStore = [NSMutableDictionary dictionary];
+            for (NSString *item in noteStores) { NSArray *cached = JPTAppleCachedSongs(item, info.isrc); if (cached) byStore[item] = cached; }
+            JPTAlbumInfo *albumInfo = [latest[album ? uri : info.albumURI] isKindOfClass:JPTAlbumInfo.class] ? latest[album ? uri : info.albumURI] : nil;
+            BOOL complete = YES;
+            NSString *text = JPTChooseNote(base, info, noteStores, byStore, albumInfo.upc, album ? albumInfo.trackURIs.count : 0, album, &complete);
+            if (text || complete) records[uri] = @[base, text ?: @""];
+            found += text != nil;
+            JPTLog(@"title note %@: %@ -> %@", uri, base, text ?: complete ? @"(none)" : @"(not answered; retried later)");
+        }
+        if (!JPTRecordTitleNotes(records)) JPTLog(@"WARNING title notes kept in memory only: %@", gJPTStorageError ?: @"write failed");
+        JPTLog(@"title notes %lu/%lu, %lu recorded", (unsigned long)found, (unsigned long)noteJobs.count, (unsigned long)records.count);
+    };
+    dispatch_group_t songs = dispatch_group_create(), noteSongs = dispatch_group_create();
+    for (NSString *item in wanted) JPTAppleFetchSongs(run, item, wanted[item].array, NO, songs);
+    for (NSString *item in optional) JPTAppleFetchSongs(run, item, optional[item].array, YES, noteSongs);
     dispatch_group_notify(songs, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (run.finished) return;
+        JPTLog(@"apple songs done in %.0f ms", -started.timeIntervalSinceNow * 1000);
         // Phase 2: artists of title candidates (language evidence) and of artist evidence songs (names).
         NSMutableDictionary<NSString *, NSMutableOrderedSet *> *fields = [NSMutableDictionary dictionary];
         void (^need)(NSString *, NSString *) = ^(NSString *identifier, NSString *field) {
@@ -520,10 +611,22 @@ static void JPTAppleRunStep(NSSet<NSString *> *uris, NSDictionary<NSString *, JP
                 JPTLog(@"apple artist %@: %@ -> %@", artistURI, job[2], choice[0]);
             }
             JPTMergeArtistNames(adopted);
-            JPTLog(@"apple step %.2f s: %lu requests, titles %lu/%lu, artists %lu/%lu%@", -started.timeIntervalSinceNow,
-                   (unsigned long)run.requests, (unsigned long)adoptedTitles, (unsigned long)titleJobs.count,
-                   (unsigned long)adopted.count, (unsigned long)artistJobs.count, run.stopped ? @", stopped" : @"");
-            finish(YES);
+            // Note-only requests may hold the step until shortly before its limit, never past it.
+            NSObject *noteGate = [NSObject new];
+            __block BOOL notesDone = NO;
+            dispatch_block_t wrapUp = ^{
+                @synchronized (noteGate) { if (notesDone) return; notesDone = YES; }
+                @synchronized (gate) { if (completed) return; }
+                if (noteJobs.count) recordNotes();
+                JPTLog(@"apple step %.2f s: %lu requests, titles %lu/%lu, artists %lu/%lu, notes %lu%@%@", -started.timeIntervalSinceNow,
+                       (unsigned long)run.requests, (unsigned long)adoptedTitles, (unsigned long)titleJobs.count,
+                       (unsigned long)adopted.count, (unsigned long)artistJobs.count, (unsigned long)noteJobs.count,
+                       run.stopped ? @", stopped" : @"", run.failed ? @", some requests failed" : @"");
+                finish(YES);
+            };
+            dispatch_queue_t utility = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+            dispatch_group_notify(noteSongs, utility, wrapUp);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(run.deadline.timeIntervalSinceNow - 0.5, 0) * NSEC_PER_SEC)), utility, wrapUp);
         });
     });
 }

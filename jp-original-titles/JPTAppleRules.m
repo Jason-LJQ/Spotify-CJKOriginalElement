@@ -26,7 +26,7 @@ static NSArray<NSString *> *JPTAppleStore(NSString *code) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         stores = @{@"zh-Hans": @[@"cn", @"zh-Hans-CN"], @"zh-TW": @[@"tw", @"zh-Hant-TW"], @"zh-HK": @[@"hk", @"zh-Hant-HK"],
-                   @"ja": @[@"jp", @"ja"], @"ko": @[@"kr", @"ko"]};
+                   @"ja": @[@"jp", @"ja"], @"ko": @[@"kr", @"ko"], @"us": @[@"us", @"en-US"]};
     });
     return stores[code];
 }
@@ -211,7 +211,7 @@ static BOOL JPTAppleCJKArtist(JPTAppleSong *song, NSDictionary<NSString *, JPTAp
 
 // Album name for an adopted song: the same-UPC album, else the unique album with the Spotify track count that has
 // the song at the Spotify disc and position. It must have CJK text and not start with the Spotify base title.
-static NSString *JPTAppleAlbumFor(JPTAppleSong *song, JPTTrackInfo *info, NSString *upc, NSUInteger trackCount, NSString *albumBase) {
+static NSString *JPTAppleMatchedAlbum(JPTAppleSong *song, JPTTrackInfo *info, NSString *upc, NSUInteger trackCount) {
     NSString *name = nil;
     if (upc.length) for (NSDictionary *album in song.albums) if ([album[@"upc"] isEqualToString:upc]) { name = album[@"name"]; break; }
     if (!name.length && trackCount) {
@@ -220,6 +220,10 @@ static NSString *JPTAppleAlbumFor(JPTAppleSong *song, JPTTrackInfo *info, NSStri
             for (NSDictionary *album in song.albums) if ([album[@"trackCount"] unsignedIntegerValue] == trackCount) [matches addObject:album];
         if (matches.count == 1) name = matches[0][@"name"];
     }
+    return name.length ? name : nil;
+}
+static NSString *JPTAppleAlbumFor(JPTAppleSong *song, JPTTrackInfo *info, NSString *upc, NSUInteger trackCount, NSString *albumBase) {
+    NSString *name = JPTAppleMatchedAlbum(song, info, upc, trackCount);
     if (!JPTHasCJK(name)) return nil;
     if (albumBase.length && [name.lowercaseString hasPrefix:albumBase.lowercaseString]) return nil;
     return name;
@@ -242,6 +246,53 @@ static NSArray *JPTAppleChooseTitle(JPTTrackInfo *info, NSArray<NSString *> *sto
         JPTAppleSong *song = JPTApplePick(candidates, upc);
         if (checkArtist && !JPTAppleCJKArtist(song, artists)) continue;
         return @[song, store];
+    }
+    return nil;
+}
+
+#pragma mark - Title notes
+
+// Storefronts for title notes: the enabled language list, then the US storefront, always last.
+static NSArray<NSString *> *JPTNoteStores(JPTLanguagePrefs *prefs) { return [prefs.order ?: @[] arrayByAddingObject:@"us"]; }
+
+// A storefront's name fits when its title body is in that item's script: Chinese items need Han without kana,
+// Japanese needs kana, Korean needs Hangul, and the US storefront needs no CJK at all (romanizations count).
+static BOOL JPTNoteScriptFits(NSString *item, NSString *name) {
+    NSString *body = JPTAppleTitleBody(name ?: @"");
+    if (JPTIsChineseCode(item)) return JPTHasHan(body) && !JPTHasHiragana(body) && !JPTHasKatakana(body);
+    if ([item isEqualToString:@"ja"]) return JPTHasHiragana(body) || JPTHasKatakana(body);
+    if ([item isEqualToString:@"ko"]) return JPTHasHangul(body);
+    return JPTFoldName(body).length && !JPTHasCJK(body);
+}
+
+// A note must add a name: not the Spotify name in other glyphs, nor that name with extra text, nor the same title body.
+static BOOL JPTNoteIsNew(NSString *base, NSString *name) {
+    NSString *a = JPTFoldName(base), *b = JPTFoldName(name);
+    if (!a.length || !b.length || [a hasPrefix:b] || [b hasPrefix:a]) return NO;
+    return ![JPTFoldName(JPTAppleTitleBody(base)) isEqualToString:JPTFoldName(JPTAppleTitleBody(name))];
+}
+
+// First fitting new name in storefront order. A storefront not answered before any note makes the choice
+// incomplete (*complete = NO), so a later storefront never stands in for an earlier one.
+static NSString *JPTChooseNote(NSString *base, JPTTrackInfo *info, NSArray<NSString *> *stores,
+                               NSDictionary<NSString *, NSArray<JPTAppleSong *> *> *songsByStore, NSString *upc,
+                               NSUInteger trackCount, BOOL album, BOOL *complete) {
+    *complete = YES;
+    if (album && !upc.length && !trackCount) { *complete = NO; return nil; }
+    for (NSString *store in stores) {
+        NSArray<JPTAppleSong *> *songs = songsByStore[store];
+        if (!songs) { *complete = NO; return nil; }
+        NSMutableArray *candidates = [NSMutableArray array];
+        for (JPTAppleSong *song in songs) if (JPTAppleDurationMatches(song, info)) [candidates addObject:song];
+        if (!candidates.count) continue;
+        NSString *name = nil;
+        if (!album) name = JPTApplePick(candidates, upc).name;
+        else {
+            JPTAppleSong *first = JPTApplePick(candidates, upc);
+            [candidates removeObject:first]; [candidates insertObject:first atIndex:0];
+            for (JPTAppleSong *song in candidates) if ((name = JPTAppleAlbumDisplayName(JPTAppleMatchedAlbum(song, info, upc, trackCount)))) break;
+        }
+        if (name && JPTNoteScriptFits(store, name) && JPTNoteIsNew(base, name)) return name;
     }
     return nil;
 }

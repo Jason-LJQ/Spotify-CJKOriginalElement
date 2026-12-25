@@ -6,6 +6,7 @@
 static sqlite3 *gJPTStore;
 static NSMutableDictionary *gArtistNames;
 static NSMutableDictionary *gJPTDirtyArtists;
+static NSMutableDictionary<NSString *, NSArray<NSString *> *> *gTitleNotes;   // URI -> @[Spotify name, note ("" = none)]
 static NSString *gJPTStorageError;
 
 static NSObject *JPTStorageLock(void) {
@@ -55,7 +56,8 @@ static BOOL JPTStorageOpen(void) {
     if (!JPTStorageExec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;"
         "CREATE TABLE IF NOT EXISTS artist_names (uri TEXT PRIMARY KEY, name TEXT NOT NULL);"
         "CREATE TABLE IF NOT EXISTS previous_fields (uri TEXT NOT NULL, field TEXT NOT NULL,"
-        "old_value TEXT NOT NULL, new_value TEXT NOT NULL, rank INTEGER NOT NULL, PRIMARY KEY(uri,field));")) {
+        "old_value TEXT NOT NULL, new_value TEXT NOT NULL, rank INTEGER NOT NULL, PRIMARY KEY(uri,field));"
+        "CREATE TABLE IF NOT EXISTS title_notes (uri TEXT PRIMARY KEY, base TEXT NOT NULL, note TEXT NOT NULL);")) {
         sqlite3_close(gJPTStore); gJPTStore = NULL; return NO;
     }
     gJPTStorageError = nil;
@@ -96,6 +98,47 @@ static NSMutableDictionary *JPTStorageLoad(BOOL previous) {
         [result removeAllObjects];
     }
     return result;
+}
+
+// Title notes: the Spotify name a note was chosen for and the note; an empty note records a finished lookup without one.
+static NSMutableDictionary *JPTStorageLoadNotes(void) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    if (!JPTStorageOpen()) return result;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(gJPTStore, "SELECT uri,base,note FROM title_notes", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        NSString *uri = JPTStorageString(stmt, 0), *base = JPTStorageString(stmt, 1), *note = JPTStorageString(stmt, 2);
+        if (([uri hasPrefix:@"spotify:track:"] || [uri hasPrefix:@"spotify:album:"]) && base.length && note) result[uri] = @[base, note];
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) { gJPTStorageError = [NSString stringWithFormat:@"SQLite read error %d", rc]; [result removeAllObjects]; }
+    return result;
+}
+
+static NSArray<NSString *> *JPTTitleNoteRecord(NSString *uri) {
+    if (!uri) return nil;
+    @synchronized (JPTStorageLock()) {
+        if (!gTitleNotes) gTitleNotes = JPTStorageLoadNotes();
+        return gTitleNotes[uri];
+    }
+}
+
+static BOOL JPTStorageRow(const char *sql, NSArray *values);
+// Notes are display-only, so they commit on their own; a failed write keeps them in memory for this process.
+static BOOL JPTRecordTitleNotes(NSDictionary<NSString *, NSArray<NSString *> *> *records) {
+    if (!records.count) return YES;
+    @synchronized (JPTStorageLock()) {
+        if (!gTitleNotes) gTitleNotes = JPTStorageLoadNotes();
+        [gTitleNotes addEntriesFromDictionary:records];
+        if (!JPTStorageOpen() || !JPTStorageExec("BEGIN IMMEDIATE")) return NO;
+        BOOL ok = YES;
+        for (NSString *uri in records) {
+            if (!(ok = JPTStorageRow("INSERT OR REPLACE INTO title_notes(uri,base,note) VALUES(?,?,?)", @[uri, records[uri][0], records[uri][1]]))) break;
+        }
+        if (ok) ok = JPTStorageExec("COMMIT");
+        if (!ok) sqlite3_exec(gJPTStore, "ROLLBACK", NULL, NULL, NULL);
+        return ok;
+    }
 }
 
 static NSMutableDictionary *JPTArtistNamesSnapshot(void) {
@@ -162,10 +205,10 @@ static BOOL JPTStorageCommit(NSArray *previousChanges) {
 static BOOL JPTStorageClear(void) {
     @synchronized (JPTStorageLock()) {
         if (!JPTStorageOpen() || !JPTStorageExec("BEGIN IMMEDIATE")) return NO;
-        if (!JPTStorageExec("DELETE FROM artist_names; DELETE FROM previous_fields; COMMIT;")) {
+        if (!JPTStorageExec("DELETE FROM artist_names; DELETE FROM previous_fields; DELETE FROM title_notes; COMMIT;")) {
             sqlite3_exec(gJPTStore, "ROLLBACK", NULL, NULL, NULL); return NO;
         }
-        [gArtistNames removeAllObjects]; [gJPTDirtyArtists removeAllObjects];
+        [gArtistNames removeAllObjects]; [gJPTDirtyArtists removeAllObjects]; [gTitleNotes removeAllObjects];
         return YES;
     }
 }
@@ -174,14 +217,16 @@ static NSString *JPTStorageSummary(void) {
     @synchronized (JPTStorageLock()) {
         if (!JPTStorageOpen()) return gJPTStorageError ?: @"Database unavailable";
         sqlite3_stmt *stmt = NULL;
-        sqlite3_int64 artists = 0, fields = 0, tracks = 0;
-        int rc = sqlite3_prepare_v2(gJPTStore, "SELECT (SELECT count(*) FROM artist_names),count(*),count(DISTINCT uri) FROM previous_fields", -1, &stmt, NULL);
+        sqlite3_int64 artists = 0, fields = 0, tracks = 0, notes = 0;
+        int rc = sqlite3_prepare_v2(gJPTStore, "SELECT (SELECT count(*) FROM artist_names),count(*),count(DISTINCT uri),"
+            "(SELECT count(*) FROM title_notes WHERE note<>'') FROM previous_fields", -1, &stmt, NULL);
         if (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
             artists = sqlite3_column_int64(stmt, 0); fields = sqlite3_column_int64(stmt, 1); tracks = sqlite3_column_int64(stmt, 2);
+            notes = sqlite3_column_int64(stmt, 3);
         }
         sqlite3_finalize(stmt);
         unsigned long long bytes = [[NSFileManager.defaultManager attributesOfItemAtPath:JPTStoragePath() error:nil][NSFileSize] unsignedLongLongValue];
-        return [NSString stringWithFormat:@"SQLite · %lld artist names · %lld previous fields / %lld tracks · %@%@", artists, fields, tracks,
+        return [NSString stringWithFormat:@"SQLite · %lld artist names · %lld previous fields / %lld tracks · %lld title notes · %@%@", artists, fields, tracks, notes,
             [NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile],
             gJPTStorageError ? [@" · " stringByAppendingString:gJPTStorageError] : @""];
     }

@@ -1389,6 +1389,7 @@ static void JPTCacheOriginals(NSDictionary *values) {
 static BOOL JPTStrictMode(void);
 static BOOL JPTCombineTitles(void);
 static BOOL JPTCombineCreditArtists(void);
+static BOOL JPTTitleNotesEnabled(void);
 
 typedef NS_ENUM(NSInteger, JPTLookupFailure) {
     JPTLookupRejected = 1, JPTLookupExhausted = 2, JPTLookupParseFailure = 3
@@ -1458,7 +1459,10 @@ static void JPTLookupRequest(NSURLRequest *request, NSURLRequest *owner, void (^
 #endif
         session = [NSURLSession sessionWithConfiguration:config];
     });
+    NSDate *queued = NSDate.date;
     [queue addOperationWithBlock:^{
+        // Spotify lookups share three slots; a long wait here means other responses' lookups ran first
+        if (-queued.timeIntervalSinceNow > 0.05) JPTLog(@"lookup queue wait %.0f ms (%lu waiting)", -queued.timeIntervalSinceNow * 1000, (unsigned long)queue.operationCount);
         NSError *stopped = JPTStopped(owner);
         if (stopped) { done(nil, nil, stopped); return; }
         dispatch_semaphore_t finished = dispatch_semaphore_create(0);
@@ -1523,6 +1527,7 @@ static void JPTQueryAttempt(NSURLRequest *template, NSData *body, NSSet *batch, 
     [request setValue:language forHTTPHeaderField:@"Accept-Language"];
     if ([request valueForHTTPHeaderField:@"Content-Length"])
         [request setValue:[NSString stringWithFormat:@"%lu", (unsigned long)request.HTTPBody.length] forHTTPHeaderField:@"Content-Length"];
+    NSDate *sent = NSDate.date;
     JPTLookupRequest(request, template, ^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         BOOL terminal = code == 429 || code == 401 || code == 403 ||
@@ -1546,8 +1551,9 @@ static void JPTQueryAttempt(NSURLRequest *template, NSData *body, NSSet *batch, 
         // Embedded artist names follow the artist language rules of each track (plan section 3)
         if (!artist) for (id value in values.allValues) JPTSanitizeArtists(value, language);
         if (!artist && values.count) JPTCacheOriginals(values);
-        JPTLog(@"lookup %@: %lu requested, %lu returned, status %ld, complete %d", language, (unsigned long)batch.count,
-               (unsigned long)values.count, (long)code, failure == nil);
+        JPTLog(@"lookup %@%@: %lu requested, %lu returned, status %ld, complete %d, %.0f ms%@", artist ? @"artists " : @"", language, (unsigned long)batch.count,
+               (unsigned long)values.count, (long)code, failure == nil, -sent.timeIntervalSinceNow * 1000,
+               error ? [NSString stringWithFormat:@", error %@ %ld", error.domain, (long)error.code] : @"");
         done(values, retry, failure, whole, terminal);
     });
 }
@@ -2026,6 +2032,40 @@ static BOOL JPTTemplate(NSURLRequest *auth, NSURLRequest **request, NSData **bod
 }
 
 #include "JPTAppleNames.m"
+#include "JPTTitleNotes.m"
+
+#pragma mark - Response timing
+
+// Diagnostics only: how long one held response spent in each stage before delivery.
+@interface JPTStageClock : NSObject
+@property (nonatomic) NSUInteger number;
+@property (nonatomic, strong) NSDate *start, *last;
+@property (nonatomic, strong) NSMutableArray<NSString *> *marks;
+@end
+@implementation JPTStageClock
+@end
+
+static JPTStageClock *JPTClockStart(void) {
+    static NSUInteger counter;
+    JPTStageClock *clock = [JPTStageClock new];
+    @synchronized (JPTStageClock.class) { clock.number = ++counter; }
+    clock.start = clock.last = NSDate.date; clock.marks = [NSMutableArray array];
+    return clock;
+}
+static void JPTClockMark(JPTStageClock *clock, NSString *stage) {
+    if (!clock) return;
+    @synchronized (clock) {
+        NSDate *now = NSDate.date;
+        [clock.marks addObject:[NSString stringWithFormat:@"%@ %.0f", stage, [now timeIntervalSinceDate:clock.last] * 1000]];
+        clock.last = now;
+    }
+}
+static NSString *JPTClockSummary(JPTStageClock *clock) {
+    @synchronized (clock) {
+        return [NSString stringWithFormat:@"#%lu held %.0f ms [%@]", (unsigned long)clock.number, -clock.start.timeIntervalSinceNow * 1000,
+                [clock.marks componentsJoinedByString:@", "]];
+    }
+}
 
 #pragma mark - Hooks
 
@@ -2166,7 +2206,11 @@ static BOOL JPTSearchPayloadIsValid(NSData *payload) {
 }
 
 // Fetches TRACK_V4 for the search tracks, then for the canonical releases of romanized ones, then rewrites
+static void JPTFinishSearchTimed(NSURLSession *, NSURLRequest *, NSData *, JPTStageClock *, void (^)(NSData *, NSError *));
 static void JPTFinishSearch(NSURLSession *session, NSURLRequest *searchRequest, NSData *payload, void (^deliver)(NSData *, NSError *)) {
+    JPTFinishSearchTimed(session, searchRequest, payload, nil, deliver);
+}
+static void JPTFinishSearchTimed(NSURLSession *session, NSURLRequest *searchRequest, NSData *payload, JPTStageClock *clock, void (^deliver)(NSData *, NSError *)) {
     NSSet<NSString *> *uris = JPTSearchTracks(payload);
     if (payload.length && !JPTSearchPayloadIsValid(payload)) {
         NSError *failure = JPTLookupFailureError(JPTLookupParseFailure, @"Search response parse failure");
@@ -2185,7 +2229,7 @@ static void JPTFinishSearch(NSURLSession *session, NSURLRequest *searchRequest, 
         for (NSString *change in changes) JPTLog(@"  %@", change);
         // Capture only the payload actually delivered to the client.
         NSData *body = patched ?: payload;
-        if (JPTCapturePreviousSearch(payload, body)) deliver((JPTCombineTitles() ? JPTPresentSearchTitles(body) : nil) ?: body, nil);
+        if (JPTCapturePreviousSearch(payload, body)) deliver(JPTPresentNotes((JPTCombineTitles() ? JPTPresentSearchTitles(body) : nil) ?: body, YES), nil);
         else deliver(nil, [NSError errorWithDomain:@"JPOriginalTitles.Storage" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not persist name changes"}]);
     };
     NSURLRequest *template = nil;
@@ -2199,6 +2243,7 @@ static void JPTFinishSearch(NSURLSession *session, NSURLRequest *searchRequest, 
     }
     template = JPTBeginResolution(template);
     void (^onQueue)(NSError *) = ^(NSError *error) {
+        JPTClockMark(clock, @"apple");
         void (^complete)(void) = ^{ NSError *failure = JPTResolutionFailure(template) ?: error;
             if (JPTBlockDelivery(failure, uris)) deliver(nil, failure); else finish(); };
         if (queue) [queue addOperationWithBlock:complete];
@@ -2206,10 +2251,13 @@ static void JPTFinishSearch(NSURLSession *session, NSURLRequest *searchRequest, 
     };
     void (^resolveArtists)(NSError *) = ^(NSError *error) {
         NSDictionary *contexts = JPTResolutionArtistContexts(JPTOriginalSnapshot(), uris, nil);
+        JPTClockMark(clock, @"albums");
         JPTFetchArtistContexts(template, templateBody, contexts, ^(NSError *artistError) {
+            JPTClockMark(clock, @"artists");
             JPTAppleStep(uris, @{}, ^(NSError *appleError) { onQueue(artistError ?: appleError); });
         }); };
     void (^resolveAlbums)(NSError *) = ^(NSError *error) {
+        JPTClockMark(clock, @"originals");
         JPTFetchAlbumOriginals(template, templateBody, uris, resolveArtists); };
     void (^canonicals)(NSError *) = ^(NSError *error) {
         // Search tracks are fetched once in the first list item (their language is unknown before that);
@@ -2316,7 +2364,13 @@ static void JPTHookDelegate(NSString *name) {
         state.done = YES;
         NSData *payload = state.buffer;
         NSInteger statusCode = [task.response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
+        JPTStageClock *clock = JPTClockStart();
         void (^deliver)(NSData *, NSError *) = ^(NSData *data, NSError *lookupError) {
+            JPTClockMark(clock, @"rewrite");
+            JPTLog(@"deliver %@ %@: HTTP %ld, %lu -> %lu bytes, task state %ld%@%@", state.search ? @"search" : state.credits ? @"credits" : @"metadata",
+                   JPTClockSummary(clock), (long)statusCode, (unsigned long)payload.length, (unsigned long)data.length, (long)task.state,
+                   error ? [NSString stringWithFormat:@", Spotify error %@ %ld", error.domain, (long)error.code] : @"",
+                   lookupError ? [NSString stringWithFormat:@", blocked: %@", lookupError.localizedDescription] : @"");
             if (!lookupError && !error && statusCode == 200 && state.credits) data = JPTNativeCreditsResponse(data, JPTCombineCreditArtists());
             if (!lookupError && data.length) origReceive(self, receiveSel, session, (NSURLSessionDataTask *)task, data);
             origComplete(self, completeSel, session, task, lookupError ?: error);
@@ -2327,7 +2381,7 @@ static void JPTHookDelegate(NSString *name) {
         }
         if (state.credits && !state.traitTracks.count && !state.artistURIs.count) { deliver(payload, nil); return; }
         if (state.search) {
-            JPTFinishSearch(session, task.currentRequest ?: task.originalRequest, payload, deliver);
+            JPTFinishSearchTimed(session, task.currentRequest ?: task.originalRequest, payload, clock, deliver);
             return;
         }
         NSDictionary<NSString *, JPTTrackInfo *> *tracks = JPTCollectMetadata(payload);
@@ -2371,28 +2425,34 @@ static void JPTHookDelegate(NSString *name) {
                 ? JPTLookupFailureError(JPTLookupParseFailure, @"Metadata rewrite parse failure") : nil;
             if (JPTBlockDelivery(failure, state.traitTracks)) deliver(nil, failure);
             else if (JPTCapturePreviousResponse(payload, patched ?: payload))
-                deliver((JPTCombineTitles() ? JPTPresentResponseTitles(patched ?: payload) : nil) ?: patched ?: payload, nil);
+                deliver(JPTPresentNotes((JPTCombineTitles() ? JPTPresentResponseTitles(patched ?: payload) : nil) ?: patched ?: payload, NO), nil);
             else deliver(nil, [NSError errorWithDomain:@"JPOriginalTitles.Storage" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not persist name changes"}]);
         };
         NSDictionary<NSString *, NSSet *> *missing = tracks ? JPTMissingOriginalGroups(tracks, state.traitTracks, originals(), clientItem, YES) : nil;
         // Deliver later on the delegate queue once original-name metadata is fetched
         NSOperationQueue *queue = session.delegateQueue;
         void (^onQueue)(NSError *) = ^(NSError *error) {
+            JPTClockMark(clock, @"album wait");
             void (^complete)(void) = ^{ NSError *failure = JPTResolutionFailure(template) ?: error;
+                JPTClockMark(clock, @"queue");
                 if (JPTBlockDelivery(failure, state.traitTracks)) deliver(nil, failure); else finish(); };
             if (queue) [queue addOperationWithBlock:complete]; else complete();
         };
         void (^resolveArtists)(NSError *) = ^(NSError *error) {
+            JPTClockMark(clock, @"albums");
             NSDictionary *contexts = JPTResolutionArtistContexts(originals(), state.traitTracks, state.artistURIs);
             JPTFetchArtistContexts(template, state.body, contexts, ^(NSError *artistError) {
+                JPTClockMark(clock, @"artists");
                 // Step d runs last; its failure blocks the response only in strict mode. Album entities then wait
                 // for Apple work already running for the same album (bounded by the step limit).
                 JPTAppleStep(state.traitTracks, tracks, ^(NSError *appleError) {
+                    JPTClockMark(clock, @"apple");
                     JPTAppleAwaitAlbums(state.traitTracks, ^{ onQueue(artistError ?: appleError); });
                 });
             });
         };
         void (^resolveAlbums)(NSError *) = ^(NSError *error) {
+            JPTClockMark(clock, @"originals");
             JPTFetchAlbumOriginals(template, state.body, state.traitTracks, resolveArtists); };
         if (!missing.count) { resolveAlbums(nil); return; }
         JPTFetchOriginalGroups(template, state.body, missing, ^(NSError *error) {

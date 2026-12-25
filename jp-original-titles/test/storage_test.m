@@ -23,7 +23,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     }
     NSString *path = JPTStoragePath();
     Check(JPTStorageOpen(), @"database opens in plugin directory");
-    Check(Count(@"SELECT count(*) FROM sqlite_master WHERE type='table'")==2, @"exactly two independent tables");
+    Check(Count(@"SELECT count(*) FROM sqlite_master WHERE type='table'")==3, @"exactly three independent tables");
     Check(Count(@"PRAGMA synchronous")==2, @"FULL synchronous durability");
     Check(JPTStorageClear(), @"clear both tables in one transaction");
     sqlite3_trace_v2(gJPTStore, SQLITE_TRACE_STMT, Trace, NULL);

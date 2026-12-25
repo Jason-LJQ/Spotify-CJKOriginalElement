@@ -13,9 +13,10 @@ static NSString *const kJPTLoggingKey = @"JPOriginalTitlesLoggingEnabled";
 static NSString *const kJPTResetRequestKey = @"JPOriginalTitlesResetRequest";
 static NSString *const kJPTLastResetKey = @"JPOriginalTitlesLastReset";
 static NSString *const kJPTMetadataPromptKey = @"JPOriginalTitlesMetadataPromptOffered";
-static NSString *const kJPTBuild = @"v8.0.2";
-static NSString *const kJPTBuildID = @"20261219-v802";
-static const NSUInteger kJPTLogLimit = 1024 * 1024;
+static NSString *const kJPTBuild = @"v8.1.0";
+static NSString *const kJPTBuildID = @"20261225-v810-exp";
+// Each of the two log files keeps up to 5 MB, so the diagnostics stay within 10 MB.
+static const NSUInteger kJPTLogLimit = 5 * 1024 * 1024;
 static atomic_bool gJPTLogging;
 static atomic_bool gJPTStrict;
 static NSString *const kJPTStrictKey = @"JPOriginalTitlesStrictMode";
@@ -44,6 +45,16 @@ static void JPTLoadCombineCreditArtists(NSUserDefaults *defaults) {
 }
 static void JPTSetCombineCreditArtists(NSUserDefaults *defaults, BOOL enabled) {
     [defaults setBool:enabled forKey:kJPTCombineCreditArtistsKey]; [defaults synchronize]; atomic_store(&gJPTCombineCreditArtists, enabled);
+}
+static atomic_bool gJPTTitleNotes;
+static NSString *const kJPTTitleNotesKey = @"JPOriginalTitlesTitleNotes";
+static BOOL JPTTitleNotesEnabled(void) { return atomic_load(&gJPTTitleNotes); }
+// Title notes default on, like combined titles; they need Apple Music lookup.
+static void JPTLoadTitleNotes(NSUserDefaults *defaults) {
+    atomic_store(&gJPTTitleNotes, [defaults objectForKey:kJPTTitleNotesKey] ? [defaults boolForKey:kJPTTitleNotesKey] : YES);
+}
+static void JPTSetTitleNotes(NSUserDefaults *defaults, BOOL enabled) {
+    [defaults setBool:enabled forKey:kJPTTitleNotesKey]; [defaults synchronize]; atomic_store(&gJPTTitleNotes, enabled);
 }
 static BOOL gJPTManagementHookInstalled;
 
@@ -90,7 +101,7 @@ static void JPTLog(NSString *format, ...) {
     va_start(args, format);
     NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    if (line.length > 2048) line = [[line substringToIndex:2048] stringByAppendingString:@" …"];
+    if (line.length > 16384) line = [[line substringToIndex:16384] stringByAppendingString:@" …"];
     NSData *data = [[NSString stringWithFormat:@"%@ %@\n", [NSDate date], line] dataUsingEncoding:NSUTF8StringEncoding];
     dispatch_async(JPTLogQueue(), ^{
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -172,6 +183,7 @@ static NSString *JPTDiagnosticSummary(void) {
     [lines addObject:JPTStrictSummary()];
     [lines addObject:[NSString stringWithFormat:@"Combined titles: %@", JPTCombineTitles() ? @"on" : @"off"]];
     [lines addObject:[NSString stringWithFormat:@"Combined Credits artists: %@", JPTCombineCreditArtists() ? @"on" : @"off"]];
+    [lines addObject:[NSString stringWithFormat:@"Title notes: %@", JPTTitleNotesEnabled() ? @"on" : @"off"]];
     JPTLanguagePrefs *prefs = JPTPrefs();
     [lines addObject:[NSString stringWithFormat:@"Languages: %@ (%@)", JPTLanguageSummary(prefs), [prefs.order componentsJoinedByString:@","]]];
     [lines addObject:[NSString stringWithFormat:@"Apple Music lookup: %@; follow list order: %@; other-language songs: %@; brackets: %@; transcriptions: %@",
@@ -591,7 +603,7 @@ static UITableViewCell *JPTSwitchCell(NSString *title, NSString *detail, BOOL on
         return cell;
     }
     NSArray *titles = @[@"Plugin Cache", @"Spotify Metadata", @"Playback Resume State"];
-    NSArray *details = @[@"Stored artist names and previous names.", @"Names and library index Spotify has cached.", @"Saved queue and position."];
+    NSArray *details = @[@"Stored artist names, previous names and title notes.", @"Names and library index Spotify has cached.", @"Saved queue and position."];
     BOOL selected = index.row == 0 ? self.plugin : index.row == 1 ? self.metadata : self.playback;
     UITableViewCell *cell = JPTCell(titles[index.row], details[index.row]);
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -708,7 +720,7 @@ typedef NS_ENUM(NSInteger, JPTRootSection) { JPTRootBanner, JPTRootNames, JPTRoo
     switch ([self kindOf:section]) {
         case JPTRootBanner: return 1;
         case JPTRootNames: return 2;
-        case JPTRootDisplay: return 3;
+        case JPTRootDisplay: return 4;
         case JPTRootAdvanced: return 1;
         case JPTRootMaintenance: return 1;
         case JPTRootAbout: return 5;
@@ -762,8 +774,10 @@ typedef NS_ENUM(NSInteger, JPTRootSection) { JPTRootBanner, JPTRootNames, JPTRoo
                                                      JPTCombineTitles(), YES, @"jpt.combineTitles", self, @selector(combineTitlesChanged:), nil);
             if (index.row == 1) return JPTSwitchCell(@"Show Previous Credits Artists", @"Renamed Credits artists show as Original｜Previous.",
                                                      JPTCombineCreditArtists(), YES, @"jpt.combineCreditArtists", self, @selector(combineCreditArtistsChanged:), nil);
-            return JPTSwitchCell(@"Artist Name Notes", @"Add another name in brackets, as in ツユ (TUYU).", prefs.bracket, YES,
+            if (index.row == 2) return JPTSwitchCell(@"Artist Name Notes", @"Add another name in brackets, as in ツユ (TUYU).", prefs.bracket, YES,
                                  @"jpt.names.bracket", self, @selector(nameSettingChanged:), kJPTBracketNamesKey);
+            return JPTSwitchCell(@"Title Notes", @"Song and album names Spotify already shows in CJK add an Apple Music name, as in 祝福｜The Blessing.",
+                                 JPTTitleNotesEnabled(), prefs.apple, @"jpt.titleNotes", self, @selector(titleNotesChanged:), nil);
         case JPTRootAdvanced: {
             NSMutableArray *on = [NSMutableArray array];
             if (prefs.strictOrder) [on addObject:@"Follow List Order"];
@@ -785,6 +799,10 @@ typedef NS_ENUM(NSInteger, JPTRootSection) { JPTRootBanner, JPTRootNames, JPTRoo
 }
 - (void)combineTitlesChanged:(UISwitch *)toggle {
     JPTSetCombineTitles([NSUserDefaults standardUserDefaults], toggle.on);
+    [self suggestPlugin:NO]; [self.tableView reloadData];
+}
+- (void)titleNotesChanged:(UISwitch *)toggle {
+    JPTSetTitleNotes([NSUserDefaults standardUserDefaults], toggle.on);
     [self suggestPlugin:NO]; [self.tableView reloadData];
 }
 - (void)combineCreditArtistsChanged:(UISwitch *)toggle {
@@ -914,6 +932,7 @@ __attribute__((constructor)) static void JPTInit(void) {
         JPTLoadStrictMode([NSUserDefaults standardUserDefaults]);
         JPTLoadCombineTitles([NSUserDefaults standardUserDefaults]);
         JPTLoadCombineCreditArtists([NSUserDefaults standardUserDefaults]);
+        JPTLoadTitleNotes([NSUserDefaults standardUserDefaults]);
         JPTProcessReset(JPTUsersPath(), [NSUserDefaults standardUserDefaults]);
         JPTInitializeNetwork(); JPTInstallManagementHook(); JPTInstallMetadataPrompt();
     }
